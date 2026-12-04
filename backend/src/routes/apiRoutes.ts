@@ -1,0 +1,2178 @@
+import crypto from 'node:crypto';
+import { Router, Request, Response } from 'express';
+import bcrypt from 'bcryptjs';
+import { z } from 'zod';
+import { ENV } from '../config/env.js';
+import { CAMPAIGN_RULES, normalizePhoneNumber, redactPhoneForLogs } from '../config/rules.js';
+import { authenticate, AuthRequest, signAuthToken } from '../middleware/auth.js';
+import { UserModel } from '../models/User.js';
+import { EmployeeModel } from '../models/Employee.js';
+import { CampaignModel } from '../models/Campaign.js';
+import { CampaignDraftModel, DraftVersionSnapshot, ICampaignDraft } from '../models/CampaignDraft.js';
+import { MessageVersionModel } from '../models/MessageVersion.js';
+import { CampaignRunModel } from '../models/CampaignRun.js';
+import { RunRecipientModel } from '../models/RunRecipient.js';
+import { ProviderTemplateModel } from '../models/ProviderTemplate.js';
+import { InboundReplyModel } from '../models/InboundReply.js';
+import { AuditLogModel } from '../models/AuditLog.js';
+import { parseSelectionExpression } from '../utils/selectionParser.js';
+import { buildEmployeeFilterQuery, resolveAndValidateAudience } from '../services/audienceService.js';
+import {
+  analyzeManualDraftEditWithAi,
+  draftOrReviseCampaignWithAi,
+  isPureAffirmativeReply,
+} from '../services/ai/aiService.js';
+import { applyMessageFormatting } from '../services/ai/messageFormatting.js';
+import { compileMessageText, WatiAdapter } from '../services/wati/watiAdapter.js';
+import { getDashboardAndReportAnalytics } from '../services/reporting/reportingService.js';
+import { answerReportQuestion } from '../services/reporting/reportQaService.js';
+import { formatIstDisplay, parseLocalDateTimeToUtc } from '../utils/timezone.js';
+
+const router = Router();
+const campaignRunChanges = new Set<string>();
+const activeRunStatuses = ['Scheduled', 'Queued', 'Sending'];
+
+
+async function wakeRustDispatcher(): Promise<void> {
+  try {
+    await fetch(`${ENV.RUST_DISPATCHER_URL}/internal/dispatch/wake`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(1500),
+    });
+  } catch {
+    // Rust polls MongoDB durably on interval; wake is purely an optimization
+  }
+}
+
+function clearDraftTemplateApproval(draft: ICampaignDraft): void {
+  draft.providerTemplateName = undefined;
+  draft.providerTemplateStatus = undefined;
+  draft.templateSubmittedAt = undefined;
+  draft.templateApprovedAt = undefined;
+  draft.templateRejectionReason = undefined;
+}
+
+function sanitizeUserError(msg?: string): string | undefined {
+  if (!msg) return undefined;
+  return msg.replace(/\bWATI\b/gi, 'WhatsApp gateway');
+}
+
+function recordDraftVersion(
+  draft: ICampaignDraft,
+  source: DraftVersionSnapshot['source'],
+  summary: string
+): void {
+  if (!draft.heading.trim() && !draft.body.trim()) return;
+  if (!Array.isArray(draft.draftVersions)) {
+    draft.draftVersions = [];
+  }
+  const latest = draft.draftVersions[draft.draftVersions.length - 1];
+  if (
+    latest &&
+    (latest.prefix || '') === (draft.prefix || '') &&
+    latest.title === draft.title &&
+    latest.heading === draft.heading &&
+    latest.body === draft.body &&
+    latest.footer === draft.footer
+  ) {
+    return;
+  }
+  draft.draftVersions.push({
+    versionNumber: draft.draftVersions.length + 1,
+    revision: draft.canonicalRevision,
+    prefix: draft.prefix || '',
+    title: draft.title || '',
+    heading: draft.heading || '',
+    body: draft.body || '',
+    footer: draft.footer || '',
+    source,
+    summary,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+async function syncOrSubmitDraftTemplate(draft: ICampaignDraft): Promise<void> {
+  if (!draft.body.trim()) return;
+
+  if (draft.providerTemplateName) {
+    const synced = await WatiAdapter.syncTemplateStatus(draft.providerTemplateName);
+    if (synced) {
+      draft.providerTemplateStatus = synced.status;
+      draft.templateRejectionReason = synced.rejectionReason;
+      if (CAMPAIGN_RULES.dispatchRules.usableTemplateStatuses.includes(synced.status)) {
+        draft.templateApprovedAt = synced.reviewedAt || draft.templateApprovedAt || new Date();
+      } else {
+        draft.templateApprovedAt = undefined;
+      }
+      return;
+    }
+  }
+
+  let resolved;
+  if (draft.isMessageLocked && draft.sourceMessageVersionId) {
+    const ver = await MessageVersionModel.findOne({ versionId: draft.sourceMessageVersionId }).lean();
+    if (ver) {
+      if (ver.providerTemplateName) {
+        const synced = await WatiAdapter.syncTemplateStatus(ver.providerTemplateName);
+        if (synced) {
+          draft.providerTemplateName = ver.providerTemplateName;
+          draft.providerTemplateStatus = synced.status;
+          draft.templateSubmittedAt = draft.templateSubmittedAt || new Date();
+          draft.templateRejectionReason = synced.rejectionReason;
+          draft.templateApprovedAt = CAMPAIGN_RULES.dispatchRules.usableTemplateStatuses.includes(synced.status)
+            ? synced.reviewedAt || new Date()
+            : undefined;
+          return;
+        }
+      }
+      resolved = await WatiAdapter.resolveOrSubmitTemplate({
+        prefix: ver.prefix || '',
+        title: ver.title,
+        heading: ver.heading,
+        body: ver.body,
+        footer: ver.footer,
+        templateMode: ver.templateMode,
+        fixedTemplateName: ver.templateMode === 'fixed' ? ver.providerTemplateName : undefined,
+        parameters: ver.parameters,
+      });
+    }
+  }
+
+  if (!resolved) {
+    resolved = await WatiAdapter.resolveOrSubmitTemplate({
+      prefix: draft.prefix || '',
+      title: draft.title,
+      heading: draft.heading,
+      body: draft.body,
+      footer: draft.footer,
+      templateMode: draft.templateMode,
+      fixedTemplateName: draft.fixedTemplateName,
+      demoSimulatePending: WatiAdapter.isDemoMode(),
+      demoApprovalDelayMs: WatiAdapter.isDemoMode() ? 2500 : undefined,
+    });
+  }
+
+  draft.providerTemplateName = resolved.templateName;
+  draft.providerTemplateStatus = resolved.status;
+  draft.templateSubmittedAt = draft.templateSubmittedAt || new Date();
+  draft.templateRejectionReason = resolved.rejectionReason;
+  if (CAMPAIGN_RULES.dispatchRules.usableTemplateStatuses.includes(resolved.status)) {
+    draft.templateApprovedAt = new Date();
+  } else {
+    draft.templateApprovedAt = undefined;
+  }
+}
+
+// 1. Health & Runtime Mode
+router.get('/health', (_req: Request, res: Response) => {
+  res.json({
+    status: 'healthy',
+    service: 'MAPIMS WhatsApp Campaigns API',
+    timezone: ENV.APP_TIMEZONE,
+    demoMode: ENV.DEMO_MODE,
+    watiMode: ENV.WATI_MODE,
+    aiProvider: ENV.AI_PROVIDER,
+    rulesVersion: CAMPAIGN_RULES.version,
+    time: new Date().toISOString(),
+  });
+});
+
+// 2. Authentication
+router.post('/auth/login', async (req: Request, res: Response) => {
+  const { email, password } = req.body as { email?: string; password?: string };
+  if (!email || !password) {
+    res.status(400).json({ success: false, message: 'Email and password are required.' });
+    return;
+  }
+
+  const user = await UserModel.findOne({ email: String(email).trim().toLowerCase(), active: true });
+  if (!user) {
+    res.status(401).json({ success: false, message: 'Invalid administrator credentials.' });
+    return;
+  }
+
+  const valid = await bcrypt.compare(String(password), user.passwordHash);
+  if (!valid) {
+    res.status(401).json({ success: false, message: 'Invalid administrator credentials.' });
+    return;
+  }
+
+  user.lastLogin = new Date();
+  await user.save();
+
+  const authUser = {
+    userId: user.userId,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+  };
+  const token = signAuthToken(authUser);
+
+  res.json({
+    success: true,
+    token,
+    user: authUser,
+    runtime: {
+      demoMode: ENV.DEMO_MODE,
+      watiMode: ENV.WATI_MODE,
+      aiProvider: ENV.AI_PROVIDER,
+      timezone: ENV.APP_TIMEZONE,
+    },
+  });
+});
+
+router.get('/auth/me', authenticate, (req: AuthRequest, res: Response) => {
+  res.json({
+    success: true,
+    user: req.user,
+    runtime: {
+      demoMode: ENV.DEMO_MODE,
+      watiMode: ENV.WATI_MODE,
+      aiProvider: ENV.AI_PROVIDER,
+      timezone: ENV.APP_TIMEZONE,
+    },
+  });
+});
+
+// 3. Employee Directory & Recipient Selection
+function parseListParam(val: unknown): string[] {
+  if (!val) return [];
+  if (Array.isArray(val)) {
+    return val.flatMap((v) => String(v).split(',')).map((s) => s.trim()).filter(Boolean);
+  }
+  return String(val)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+router.get('/employees', authenticate, async (req: AuthRequest, res: Response) => {
+  const search = req.query.search ? String(req.query.search) : '';
+  const departments = parseListParam(req.query.departments);
+  const designations = parseListParam(req.query.designations);
+  const page = Math.max(1, Number(req.query.page || 1));
+  const pageSize = Math.min(200, Math.max(10, Number(req.query.pageSize || 50)));
+
+  const filterQuery = buildEmployeeFilterQuery({ search, departments, designations });
+
+  const [items, totalMatching, allDepartments, allDesignations, totalDirectoryCount] = await Promise.all([
+    EmployeeModel.find(filterQuery)
+      .sort({ selectionNumber: 1 })
+      .skip((page - 1) * pageSize)
+      .limit(pageSize)
+      .lean(),
+    EmployeeModel.countDocuments(filterQuery),
+    EmployeeModel.distinct('department'),
+    EmployeeModel.distinct('designation'),
+    EmployeeModel.countDocuments({}),
+  ]);
+
+  const formatted = items.map((e) => {
+    const eligible = e.active && e.consentStatus === 'Opted-In' && e.isValidNumber;
+    let eligibilityLabel = 'Eligible';
+    if (!e.active) eligibilityLabel = 'Inactive';
+    else if (e.consentStatus !== 'Opted-In') eligibilityLabel = e.consentStatus;
+    else if (!e.isValidNumber) eligibilityLabel = 'Invalid number';
+
+    return {
+      employeeId: e.employeeId,
+      selectionNumber: e.selectionNumber,
+      name: e.name,
+      department: e.department,
+      designation: e.designation,
+      staffType: e.staffType,
+      whatsappNumber: e.whatsappNumber,
+      maskedNumber: e.maskedNumber,
+      active: e.active,
+      consentStatus: e.consentStatus,
+      isValidNumber: e.isValidNumber,
+      eligible,
+      eligibilityLabel,
+    };
+  });
+
+  res.json({
+    success: true,
+    items: formatted,
+    pagination: {
+      page,
+      pageSize,
+      totalMatching,
+      totalPages: Math.max(1, Math.ceil(totalMatching / pageSize)),
+      totalDirectoryCount,
+    },
+    facets: {
+      departments: allDepartments.sort(),
+      designations: allDesignations.sort(),
+    },
+  });
+});
+
+router.post('/employees', authenticate, async (req: AuthRequest, res: Response) => {
+  const { employeeId, name, department, designation, whatsappNumber, consentStatus, active } = req.body as {
+    employeeId?: string;
+    name?: string;
+    department?: string;
+    designation?: string;
+    whatsappNumber?: string;
+    consentStatus?: 'Opted-In' | 'Opted-Out' | 'Pending Verification' | 'Unknown';
+    active?: boolean;
+  };
+
+  if (!name?.trim() || !department?.trim() || !designation?.trim() || !whatsappNumber?.trim()) {
+    res.status(400).json({
+      success: false,
+      message: 'Name, department, designation, and WhatsApp number are required.',
+    });
+    return;
+  }
+
+  const norm = normalizePhoneNumber(whatsappNumber);
+  const topEmp = await EmployeeModel.findOne({}).sort({ selectionNumber: -1 }).select('selectionNumber').lean();
+  const nextSelectionNumber = (topEmp?.selectionNumber || 0) + 1;
+  const resolvedEmpId = (employeeId?.trim() || `MAP${10000 + nextSelectionNumber}`).toUpperCase();
+
+  const existing = await EmployeeModel.findOne({ employeeId: resolvedEmpId }).lean();
+  if (existing) {
+    res.status(409).json({
+      success: false,
+      message: `Employee ID "${resolvedEmpId}" already exists in the directory.`,
+    });
+    return;
+  }
+
+  const created = await EmployeeModel.create({
+    selectionNumber: nextSelectionNumber,
+    employeeId: resolvedEmpId,
+    name: name.trim(),
+    department: department.trim(),
+    designation: designation.trim(),
+    category: 'Administration',
+    staffType: 'Non-Teaching',
+    whatsappNumber: norm.isValid ? norm.e164 : whatsappNumber.trim(),
+    normalizedPhone: norm.e164,
+    maskedNumber: norm.masked,
+    isValidNumber: norm.isValid,
+    consentStatus: consentStatus || 'Opted-In',
+    consentSource: 'Admin Directory Entry',
+    active: active !== false,
+  });
+
+  await AuditLogModel.create({
+    actorId: req.user!.userId,
+    actorName: req.user!.name,
+    actorRole: req.user!.role,
+    action: 'EMPLOYEE_CREATED',
+    resourceType: 'Employee',
+    resourceId: created.employeeId,
+    details: `Added employee ${created.name} (No. ${created.selectionNumber}, ${redactPhoneForLogs(created.whatsappNumber)}).`,
+  });
+
+  res.status(201).json({
+    success: true,
+    employee: {
+      employeeId: created.employeeId,
+      selectionNumber: created.selectionNumber,
+      name: created.name,
+      department: created.department,
+      designation: created.designation,
+      staffType: created.staffType,
+      whatsappNumber: created.whatsappNumber,
+      maskedNumber: created.maskedNumber,
+      active: created.active,
+      consentStatus: created.consentStatus,
+      isValidNumber: created.isValidNumber,
+      eligible: created.active && created.consentStatus === 'Opted-In' && created.isValidNumber,
+      eligibilityLabel: created.active && created.consentStatus === 'Opted-In' && created.isValidNumber ? 'Eligible' : 'Ineligible',
+    },
+  });
+});
+
+router.patch('/employees/:employeeId', authenticate, async (req: AuthRequest, res: Response) => {
+  const { employeeId } = req.params;
+  const { active, consentStatus } = req.body as { active?: boolean; consentStatus?: string };
+
+  const emp = await EmployeeModel.findOne({ employeeId: String(employeeId).toUpperCase() });
+  if (!emp) {
+    res.status(404).json({ success: false, message: 'Employee not found.' });
+    return;
+  }
+
+  if (typeof active === 'boolean') emp.active = active;
+  if (consentStatus && ['Opted-In', 'Opted-Out', 'Pending Verification', 'Unknown'].includes(consentStatus)) {
+    emp.consentStatus = consentStatus as typeof emp.consentStatus;
+  }
+  await emp.save();
+
+  await AuditLogModel.create({
+    actorId: req.user!.userId,
+    actorName: req.user!.name,
+    actorRole: req.user!.role,
+    action: 'EMPLOYEE_UPDATED',
+    resourceType: 'Employee',
+    resourceId: emp.employeeId,
+    details: `Updated eligibility flags (active=${emp.active}, consentStatus=${emp.consentStatus}) without changing selectionNumber ${emp.selectionNumber}.`,
+  });
+
+  res.json({ success: true, employee: emp });
+});
+
+router.post('/employees/select-all-matching', authenticate, async (req: AuthRequest, res: Response) => {
+  const { search, departments, designations } = req.body as {
+    search?: string;
+    departments?: string[];
+    designations?: string[];
+  };
+
+  const filterQuery = buildEmployeeFilterQuery({ search, departments, designations });
+  const docs = await EmployeeModel.find({
+    ...filterQuery,
+    active: true,
+    consentStatus: 'Opted-In',
+    isValidNumber: true,
+  })
+    .sort({ selectionNumber: 1 })
+    .select('employeeId selectionNumber')
+    .lean();
+
+  res.json({
+    success: true,
+    matchedCount: docs.length,
+    employeeIds: docs.map((d) => d.employeeId),
+  });
+});
+
+router.post('/employees/preview-selection', authenticate, async (req: AuthRequest, res: Response) => {
+  const { expression, search, departments, designations, selectedEmployeeIds } = req.body as {
+    expression?: string;
+    search?: string;
+    departments?: string[];
+    designations?: string[];
+    selectedEmployeeIds?: string[];
+  };
+
+  const parsed = parseSelectionExpression(String(expression || ''));
+  if (!parsed.valid) {
+    res.status(400).json({
+      success: false,
+      valid: false,
+      error: parsed.error,
+      offendingToken: parsed.offendingToken,
+    });
+    return;
+  }
+
+  const filterQuery = buildEmployeeFilterQuery({ search, departments, designations });
+  const selectedSet = new Set((selectedEmployeeIds || []).map((id) => String(id).trim()));
+
+  // Fetch all employees whose selectionNumber is in parsed.numbers
+  const [matchingActiveFilterDocs, allReferencedDocs] = await Promise.all([
+    EmployeeModel.find({
+      ...filterQuery,
+      selectionNumber: { $in: parsed.numbers },
+    })
+      .sort({ selectionNumber: 1 })
+      .select('employeeId selectionNumber active consentStatus isValidNumber')
+      .lean(),
+    EmployeeModel.find({
+      selectionNumber: { $in: parsed.numbers },
+    })
+      .select('employeeId selectionNumber active consentStatus isValidNumber')
+      .lean(),
+  ]);
+
+  const eligibleInFilter: string[] = [];
+  const alreadySelectedInFilter: string[] = [];
+  let excludedInFilterCount = 0;
+
+  const matchingFilterNumbers = new Set<number>();
+  for (const doc of matchingActiveFilterDocs) {
+    matchingFilterNumbers.add(doc.selectionNumber);
+    const isEligible = doc.active && doc.consentStatus === 'Opted-In' && doc.isValidNumber;
+    if (!isEligible) {
+      excludedInFilterCount += 1;
+      continue;
+    }
+    if (selectedSet.has(doc.employeeId)) {
+      alreadySelectedInFilter.push(doc.employeeId);
+    } else {
+      eligibleInFilter.push(doc.employeeId);
+    }
+  }
+
+  // Numbers in parsed.numbers that either don't exist in DB, were filtered out by active filters, or are ineligible
+  const missingOrFilteredOutCount = parsed.numbers.length - matchingFilterNumbers.size;
+  const unmatchedOrExcludedCount = missingOrFilteredOutCount + excludedInFilterCount;
+
+  const existingByNumber = new Set(allReferencedDocs.map((d) => d.selectionNumber));
+  const missingNumbers = parsed.numbers.filter((n) => !existingByNumber.has(n));
+
+  res.json({
+    success: true,
+    valid: true,
+    requestedCount: parsed.numbers.length,
+    matchedCount: eligibleInFilter.length,
+    alreadySelectedCount: alreadySelectedInFilter.length,
+    unmatchedOrExcludedCount,
+    newlyMatchedIds: eligibleInFilter,
+    alreadySelectedIds: alreadySelectedInFilter,
+    missingNumbersPreview: missingNumbers.slice(0, 15),
+  });
+});
+
+router.post('/employees/validate-audience', authenticate, async (req: AuthRequest, res: Response) => {
+  const { selectedEmployeeIds, currentFilter } = req.body as {
+    selectedEmployeeIds?: string[];
+    currentFilter?: { search?: string; departments?: string[]; designations?: string[] };
+  };
+  const ids = Array.isArray(selectedEmployeeIds) ? selectedEmployeeIds : [];
+  const resolved = await resolveAndValidateAudience(ids);
+
+  let outsideFilterCount = 0;
+  if (currentFilter && ids.length > 0) {
+    const filterQuery = buildEmployeeFilterQuery(currentFilter);
+    const inFilterCount = await EmployeeModel.countDocuments({
+      ...filterQuery,
+      employeeId: { $in: ids },
+    });
+    outsideFilterCount = Math.max(0, ids.length - inFilterCount);
+  }
+
+  res.json({
+    success: true,
+    outsideFilterCount,
+    ...resolved,
+  });
+});
+
+// 4. Dashboard Analytics
+router.get('/dashboard', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const range = req.query.range ? String(req.query.range) : 'this_month';
+    const from = req.query.from ? String(req.query.from) : undefined;
+    const to = req.query.to ? String(req.query.to) : undefined;
+    const granularity = req.query.granularity === 'month' ? 'month' : 'day';
+
+    const data = await getDashboardAndReportAnalytics({ range, from, to, granularity });
+    res.json({ success: true, ...data });
+  } catch (err) {
+    res.status(400).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Invalid dashboard filter parameters.',
+    });
+  }
+});
+
+// 5. Campaigns Home & Detail Drawer
+router.get('/campaigns', authenticate, async (_req: AuthRequest, res: Response) => {
+  const [campaigns, activeDrafts, latestRuns] = await Promise.all([
+    CampaignModel.find({ deletedAt: null }).sort({ updatedAt: -1 }).lean(),
+    CampaignDraftModel.find({ status: 'active' }).sort({ updatedAt: -1 }).lean(),
+    CampaignRunModel.find({}).sort({ confirmedAt: -1 }).lean(),
+  ]);
+
+  const draftByCampaign = new Map(activeDrafts.map((d) => [d.campaignId, d]));
+  const runsByCampaign = new Map<string, typeof latestRuns>();
+  for (const r of latestRuns) {
+    const arr = runsByCampaign.get(r.campaignId) || [];
+    arr.push(r);
+    runsByCampaign.set(r.campaignId, arr);
+  }
+
+  const items = campaigns.map((c) => {
+    const draft = draftByCampaign.get(c.campaignId);
+    const runs = runsByCampaign.get(c.campaignId) || [];
+    const latestRun = runs[0];
+
+    // If a campaign has a latest run, display its run date/status; if only an active draft exists, display Draft
+    const hasRun = Boolean(latestRun);
+    const displayDate = hasRun ? latestRun!.actualStartedAt || latestRun!.requestedSendAt || latestRun!.confirmedAt : draft?.updatedAt || c.updatedAt;
+    const recipientCount = hasRun
+      ? latestRun!.metrics?.totalDestinations ?? latestRun!.audienceStats?.uniqueDestinationCount ?? 0
+      : draft?.selectedEmployeeIds?.length ?? 0;
+    const status = hasRun ? latestRun!.status : 'Draft';
+
+    return {
+      campaignId: c.campaignId,
+      title: latestRun?.title || draft?.title || c.title,
+      status,
+      mostRecentDate: displayDate,
+      mostRecentDateIst: formatIstDisplay(displayDate),
+      recipientCount,
+      hasActiveDraft: Boolean(draft),
+      activeDraftId: draft?.draftId,
+      latestRunId: latestRun?.runId,
+      runCount: runs.length,
+      canDelete: !runs.some((run) => activeRunStatuses.includes(run.status)),
+    };
+  });
+
+  res.json({ success: true, items });
+});
+
+async function deleteCampaignTemplates(campaignId: string): Promise<number> {
+  const [draftNames, fixedNames, versionNames, runNames] = await Promise.all([
+    CampaignDraftModel.distinct('providerTemplateName', { campaignId }),
+    CampaignDraftModel.distinct('fixedTemplateName', { campaignId }),
+    MessageVersionModel.distinct('providerTemplateName', { campaignId }),
+    CampaignRunModel.distinct('providerTemplateName', { campaignId }),
+  ]);
+  const templateNames = [...new Set([...draftNames, ...fixedNames, ...versionNames, ...runNames].filter(Boolean))];
+  if (templateNames.length === 0) return 0;
+
+  const templates = await ProviderTemplateModel.find({ templateName: { $in: templateNames } }).lean();
+  let retained = templateNames.length - templates.length;
+  for (const template of templates) {
+    if (template.status === 'DELETED') continue;
+    if (!template.contentHash || template.isFixedTemplate || !template.templateName.startsWith('mapims_')) {
+      retained += 1;
+      continue;
+    }
+
+    const providerTemplateName = template.templateName;
+    const other = { campaignId: { $ne: campaignId } };
+    const [draftRefs, versionRefs, runRefs, activeRun] = await Promise.all([
+      CampaignDraftModel.distinct('campaignId', {
+        ...other, status: 'active', $or: [{ providerTemplateName }, { fixedTemplateName: providerTemplateName }],
+      }),
+      MessageVersionModel.distinct('campaignId', { ...other, providerTemplateName }),
+      CampaignRunModel.distinct('campaignId', { ...other, providerTemplateName }),
+      CampaignRunModel.exists({ ...other, providerTemplateName, status: { $in: activeRunStatuses } }),
+    ]);
+    const otherCampaignIds = [...new Set([...draftRefs, ...versionRefs, ...runRefs])];
+    if (activeRun || (otherCampaignIds.length && await CampaignModel.exists({
+      campaignId: { $in: otherCampaignIds }, deletedAt: null,
+    }))) {
+      retained += 1;
+      continue;
+    }
+    await WatiAdapter.deleteManagedTemplate(template);
+  }
+
+  return retained;
+}
+
+router.delete('/campaigns/:campaignId', authenticate, async (req: AuthRequest, res: Response) => {
+  const campaignId = String(req.params.campaignId);
+  if (campaignRunChanges.has(campaignId)) {
+    res.status(409).json({ success: false, message: 'A campaign operation is in progress. Try again shortly.' });
+    return;
+  }
+
+  campaignRunChanges.add(campaignId);
+  try {
+    if (await CampaignRunModel.exists({ campaignId, status: { $in: activeRunStatuses } })) {
+      res.status(409).json({ success: false, message: 'Campaigns with scheduled, queued, or sending runs cannot be deleted.' });
+      return;
+    }
+
+    const campaign = await CampaignModel.exists({ campaignId });
+    if (!campaign) {
+      res.status(204).end();
+      return;
+    }
+
+    const retainedTemplates = await deleteCampaignTemplates(campaignId);
+    await CampaignModel.updateOne({ campaignId, deletedAt: null }, { $set: { deletedAt: new Date() } });
+    res.json({ success: true, retainedTemplates });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Unable to delete the campaign and its WATI templates. Try again.',
+    });
+  } finally {
+    campaignRunChanges.delete(campaignId);
+  }
+});
+
+router.get('/campaigns/:campaignId', authenticate, async (req: AuthRequest, res: Response) => {
+  const campaignId = String(req.params.campaignId);
+  const campaign = await CampaignModel.findOne({ campaignId, deletedAt: null }).lean();
+  if (!campaign) {
+    res.status(404).json({ success: false, message: 'Campaign not found.' });
+    return;
+  }
+
+  const [draft, runs, versions] = await Promise.all([
+    CampaignDraftModel.findOne({ campaignId, status: 'active' }).lean(),
+    CampaignRunModel.find({ campaignId }).sort({ confirmedAt: -1 }).lean(),
+    MessageVersionModel.find({ campaignId }).sort({ createdAt: -1 }).lean(),
+  ]);
+
+  const latestVersion = versions[0];
+  const latestRun = runs[0];
+
+  const messagePreview = latestVersion
+    ? {
+        prefix: latestVersion.prefix || '',
+        heading: latestVersion.heading,
+        body: latestVersion.body,
+        footer: latestVersion.footer,
+        compiledText: latestVersion.compiledText,
+        templateMode: latestVersion.templateMode,
+      }
+    : draft
+      ? {
+          prefix: draft.prefix || '',
+          heading: draft.heading,
+          body: draft.body,
+          footer: draft.footer,
+          compiledText: compileMessageText({
+            prefix: draft.prefix || '',
+            heading: draft.heading,
+            body: draft.body,
+            footer: draft.footer,
+          }),
+          templateMode: draft.templateMode,
+        }
+      : { prefix: '', heading: '', body: '', footer: '', compiledText: '', templateMode: 'dynamic' };
+
+  res.json({
+    success: true,
+    campaign: {
+      campaignId: campaign.campaignId,
+      title: latestRun?.title || draft?.title || campaign.title,
+      createdBy: campaign.createdBy,
+      messagePreview,
+      activeDraftId: draft?.draftId,
+      runs: runs.map((r) => ({
+        runId: r.runId,
+        status: r.status,
+        requestedSendAt: r.requestedSendAt,
+        requestedSendAtIst: formatIstDisplay(r.requestedSendAt),
+        actualStartedAt: r.actualStartedAt,
+        actualStartedAtIst: formatIstDisplay(r.actualStartedAt),
+        completedAtIst: formatIstDisplay(r.completedAt),
+        confirmedBy: r.confirmedBy,
+        departmentSnapshot: r.departmentSnapshot,
+        audienceStats: r.audienceStats,
+        metrics: r.metrics,
+        actionableError: r.actionableError,
+        providerDiagnostics: r.providerDiagnostics,
+      })),
+      actions: {
+        canContinueDraft: Boolean(draft),
+        canUseAgain: Boolean(latestRun),
+        canDuplicateAndEdit: Boolean(latestRun || (draft && (draft.heading || draft.body))),
+        canViewReport: runs.some((r) =>
+          CAMPAIGN_RULES.dispatchRules.launchedRunStatusesForReporting.includes(r.status)
+        ),
+      },
+    },
+  });
+});
+
+// 6. Drafts, Chat Drafting & Reuse/Duplicate Flows
+router.post('/drafts', authenticate, async (req: AuthRequest, res: Response) => {
+  const { mode, sourceCampaignId, sourceRunId, clearRecipients } = req.body as {
+    mode?: 'new' | 'duplicate' | 'use_again';
+    sourceCampaignId?: string;
+    sourceRunId?: string;
+    clearRecipients?: boolean;
+  };
+
+  const userInfo = {
+    userId: req.user!.userId,
+    name: req.user!.name,
+    email: req.user!.email,
+  };
+
+  if (sourceCampaignId && (mode === 'use_again' || mode === 'duplicate') &&
+    !await CampaignModel.exists({ campaignId: sourceCampaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Source campaign not found.' });
+    return;
+  }
+
+  if (mode === 'use_again' && sourceCampaignId) {
+    const run = sourceRunId
+      ? await CampaignRunModel.findOne({ runId: sourceRunId, campaignId: sourceCampaignId }).lean()
+      : await CampaignRunModel.findOne({ campaignId: sourceCampaignId }).sort({ confirmedAt: -1 }).lean();
+
+    if (!run) {
+      res.status(404).json({ success: false, message: 'Source campaign run not found.' });
+      return;
+    }
+
+    const version = await MessageVersionModel.findOne({ versionId: run.messageVersionId }).lean();
+    if (!version) {
+      res.status(404).json({ success: false, message: 'Source message version not found.' });
+      return;
+    }
+
+    const prevRecipients = clearRecipients
+      ? []
+      : await RunRecipientModel.find({ runId: run.runId }).select('employeeId').lean();
+
+    const draftId = `drf_${crypto.randomUUID().slice(0, 12)}`;
+    const draft = await CampaignDraftModel.create({
+      draftId,
+      campaignId: run.campaignId,
+      status: 'active',
+      step: 'recipients',
+      canonicalRevision: 1,
+      prefix: version.prefix || '',
+      title: version.title,
+      heading: version.heading,
+      body: version.body,
+      footer: version.footer,
+      templateMode: version.templateMode,
+      fixedTemplateName: version.templateMode === 'fixed' ? version.providerTemplateName : undefined,
+      providerTemplateName: version.providerTemplateName,
+      lockedHeader: version.lockedHeader,
+      lockedBodyPrefix: version.lockedBodyPrefix,
+      lockedBodySuffix: version.lockedBodySuffix,
+      lockedFooter: version.lockedFooter,
+      isMessageLocked: true,
+      awaitingConfirmation: false,
+      chatMessages: [],
+      selectedEmployeeIds: prevRecipients.map((r) => r.employeeId),
+      sourceCampaignId: run.campaignId,
+      sourceRunId: run.runId,
+      sourceMessageVersionId: version.versionId,
+      createdBy: userInfo,
+      updatedBy: userInfo,
+    });
+
+    try {
+      await syncOrSubmitDraftTemplate(draft);
+      await draft.save();
+    } catch {
+      // Non-fatal on draft open; live polling or confirm will report explicit provider error
+    }
+
+    res.status(201).json({ success: true, draft });
+    return;
+  }
+
+  if (mode === 'duplicate' && sourceCampaignId) {
+    const campaignId = `cmp_${crypto.randomUUID().slice(0, 12)}`;
+    const draftId = `drf_${crypto.randomUUID().slice(0, 12)}`;
+
+    const latestRun = sourceRunId
+      ? await CampaignRunModel.findOne({ runId: sourceRunId, campaignId: sourceCampaignId }).lean()
+      : await CampaignRunModel.findOne({ campaignId: sourceCampaignId }).sort({ confirmedAt: -1 }).lean();
+
+    let sourceTitle = 'Duplicated Campaign';
+    let prefix = '';
+    let heading = '';
+    let body = '';
+    let footer = '';
+    let templateMode: 'dynamic' | 'fixed' = 'dynamic';
+    let fixedTemplateName: string | undefined;
+    let lockedHeader: string | undefined;
+    let lockedBodyPrefix: string | undefined;
+    let lockedBodySuffix: string | undefined;
+    let lockedFooter: string | undefined;
+
+    if (latestRun) {
+      const ver = await MessageVersionModel.findOne({ versionId: latestRun.messageVersionId }).lean();
+      if (ver) {
+        sourceTitle = `${ver.title} (Copy)`;
+        prefix = ver.prefix || '';
+        heading = ver.heading;
+        body = ver.body;
+        footer = ver.footer;
+        templateMode = ver.templateMode;
+        fixedTemplateName = ver.templateMode === 'fixed' ? ver.providerTemplateName : undefined;
+        lockedHeader = ver.lockedHeader;
+        lockedBodyPrefix = ver.lockedBodyPrefix;
+        lockedBodySuffix = ver.lockedBodySuffix;
+        lockedFooter = ver.lockedFooter;
+      }
+    } else {
+      const srcDraft = await CampaignDraftModel.findOne({ campaignId: sourceCampaignId }).sort({ updatedAt: -1 }).lean();
+      if (!srcDraft) {
+        res.status(404).json({ success: false, message: 'Source campaign not found.' });
+        return;
+      }
+      sourceTitle = `${srcDraft.title} (Copy)`;
+      prefix = srcDraft.prefix || '';
+      heading = srcDraft.heading;
+      body = srcDraft.body;
+      footer = srcDraft.footer;
+      templateMode = srcDraft.templateMode;
+      fixedTemplateName = srcDraft.fixedTemplateName;
+    }
+
+    await CampaignModel.create({
+      campaignId,
+      title: sourceTitle,
+      latestDraftId: draftId,
+      createdBy: userInfo,
+    });
+
+    const draft = await CampaignDraftModel.create({
+      draftId,
+      campaignId,
+      status: 'active',
+      step: 'preview',
+      canonicalRevision: 1,
+      prefix,
+      title: sourceTitle,
+      heading,
+      body,
+      footer,
+      draftVersions:
+        heading || body
+          ? [
+              {
+                versionNumber: 1,
+                revision: 1,
+                prefix,
+                title: sourceTitle,
+                heading,
+                body,
+                footer,
+                source: 'ai_create',
+                summary: 'Duplicated starting template',
+                createdAt: new Date().toISOString(),
+              },
+            ]
+          : [],
+      templateMode,
+      fixedTemplateName,
+      lockedHeader,
+      lockedBodyPrefix,
+      lockedBodySuffix,
+      lockedFooter,
+      isMessageLocked: false,
+      awaitingConfirmation: true,
+      chatMessages: [
+        {
+          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          role: 'assistant',
+          content: 'Would you like to edit this message or continue to recipient selection?',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      selectedEmployeeIds: [], // Duplicate and edit ALWAYS starts with an empty audience
+      sourceCampaignId,
+      sourceRunId,
+      createdBy: userInfo,
+      updatedBy: userInfo,
+    });
+
+    res.status(201).json({ success: true, draft });
+    return;
+  }
+
+  // Brand-new campaign draft
+  const campaignId = `cmp_${crypto.randomUUID().slice(0, 12)}`;
+  const draftId = `drf_${crypto.randomUUID().slice(0, 12)}`;
+
+  await CampaignModel.create({
+    campaignId,
+    title: 'Untitled campaign',
+    latestDraftId: draftId,
+    createdBy: userInfo,
+  });
+
+  const draft = await CampaignDraftModel.create({
+    draftId,
+    campaignId,
+    status: 'active',
+    step: 'chat',
+    canonicalRevision: 1,
+    title: 'Untitled campaign',
+    heading: '',
+    body: '',
+    footer: '',
+    templateMode: 'dynamic',
+    isMessageLocked: false,
+    awaitingConfirmation: false,
+    chatMessages: [
+      {
+        id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+        role: 'assistant',
+        content: 'How can I help you create your campaign?',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    selectedEmployeeIds: [],
+    createdBy: userInfo,
+    updatedBy: userInfo,
+  });
+
+  res.status(201).json({ success: true, draft });
+});
+
+router.get('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+  if ((draft.step === 'recipients' || draft.step === 'review') && draft.body.trim()) {
+    try {
+      const prevStatus = draft.providerTemplateStatus;
+      const prevName = draft.providerTemplateName;
+      await syncOrSubmitDraftTemplate(draft);
+      if (draft.providerTemplateStatus !== prevStatus || draft.providerTemplateName !== prevName) {
+        await draft.save();
+      }
+    } catch {
+      // Surface status polling errors on explicit template-status or confirm endpoints
+    }
+  }
+  res.json({ success: true, draft });
+});
+
+router.get('/drafts/:draftId/template-status', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+  try {
+    const prevStatus = draft.providerTemplateStatus;
+    const prevName = draft.providerTemplateName;
+    await syncOrSubmitDraftTemplate(draft);
+    if (draft.providerTemplateStatus !== prevStatus || draft.providerTemplateName !== prevName) {
+      await draft.save();
+    }
+    res.json({
+      success: true,
+      templateName: draft.providerTemplateName,
+      status: draft.providerTemplateStatus,
+      submittedAt: draft.templateSubmittedAt,
+      approvedAt: draft.templateApprovedAt,
+      rejectionReason: draft.templateRejectionReason,
+      draft,
+    });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Unable to check Meta WhatsApp template status.',
+    });
+  }
+});
+
+router.patch('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const body = req.body as {
+    prefix?: string;
+    title?: string;
+    heading?: string;
+    body?: string;
+    footer?: string;
+    fromManualEditor?: boolean;
+    step?: 'chat' | 'preview' | 'recipients' | 'review';
+    selectedEmployeeIds?: string[];
+    templateMode?: 'dynamic' | 'fixed';
+    fixedTemplateName?: string;
+    expectedRevision?: number;
+  };
+
+  if (typeof body.expectedRevision === 'number' && body.expectedRevision < draft.canonicalRevision) {
+    res.status(409).json({
+      success: false,
+      staleRevision: true,
+      message: 'A newer revision exists.',
+      draft,
+    });
+    return;
+  }
+
+  const beforeDraftSnapshot = {
+    prefix: draft.prefix || '',
+    title: draft.title || '',
+    heading: draft.heading || '',
+    body: draft.body || '',
+    footer: draft.footer || '',
+  };
+
+  let contentChanged = false;
+  let fixedTemplateApplied = false;
+
+  if (!draft.sourceMessageVersionId && body.templateMode === 'dynamic' && draft.templateMode === 'fixed') {
+    draft.templateMode = 'dynamic';
+    draft.fixedTemplateName = undefined;
+    draft.lockedHeader = undefined;
+    draft.lockedBodyPrefix = undefined;
+    draft.lockedBodySuffix = undefined;
+    draft.lockedFooter = undefined;
+    draft.isMessageLocked = false;
+    contentChanged = true;
+  }
+
+  if (body.templateMode === 'fixed' && body.fixedTemplateName && !draft.sourceMessageVersionId) {
+    const tmpl = await ProviderTemplateModel.findOne({ templateName: body.fixedTemplateName }).lean();
+    if (tmpl) {
+      const synced = await WatiAdapter.syncTemplateStatus(tmpl.templateName);
+      if (tmpl.category !== 'UTILITY' || !synced || !CAMPAIGN_RULES.dispatchRules.usableTemplateStatuses.includes(synced.status)) {
+        res.status(409).json({ success: false, message: synced?.rejectionReason || 'Select a template approved as Utility.' });
+        return;
+      }
+      draft.templateMode = 'fixed';
+      draft.fixedTemplateName = tmpl.templateName;
+      draft.prefix = '';
+      draft.title = tmpl.headerText || tmpl.templateName;
+      draft.heading = tmpl.headerText || '';
+      draft.footer = tmpl.footer || '';
+      draft.lockedHeader = tmpl.headerText || '';
+      draft.lockedFooter = tmpl.footer || '';
+      draft.providerTemplateName = tmpl.templateName;
+      draft.providerTemplateStatus = synced.status;
+      const marker = '{{1}}';
+      const hasSingleMarker = tmpl.body.includes(marker) && !tmpl.body.includes('{{2}}');
+      const markerIdx = tmpl.body.indexOf(marker);
+      if (hasSingleMarker && markerIdx >= 0) {
+        draft.lockedBodyPrefix = tmpl.body.slice(0, markerIdx);
+        draft.lockedBodySuffix = tmpl.body.slice(markerIdx + marker.length);
+        draft.body = tmpl.customParams?.[0]?.paramValue || draft.body || 'Hospital announcement';
+        draft.isMessageLocked = false;
+      } else {
+        draft.lockedBodyPrefix = '';
+        draft.lockedBodySuffix = '';
+        draft.body = tmpl.body;
+        draft.isMessageLocked = true;
+      }
+      draft.templateSubmittedAt = tmpl.submittedAt || new Date();
+      draft.templateApprovedAt = synced.reviewedAt || new Date();
+      draft.templateRejectionReason = synced.rejectionReason;
+      draft.canonicalRevision += 1;
+      fixedTemplateApplied = true;
+      await CampaignModel.updateOne(
+        { campaignId: draft.campaignId },
+        { $set: { title: draft.title } }
+      );
+    }
+  } else if (!draft.isMessageLocked) {
+    if (typeof body.prefix === 'string' && body.prefix !== (draft.prefix || '')) {
+      draft.prefix = body.prefix;
+      contentChanged = true;
+    }
+    if (typeof body.title === 'string' && body.title !== draft.title) {
+      draft.title = body.title.trim() || 'Untitled campaign';
+      contentChanged = true;
+    }
+    if (typeof body.heading === 'string' && body.heading !== draft.heading) {
+      draft.heading = body.heading;
+      contentChanged = true;
+    }
+    if (typeof body.body === 'string' && body.body !== draft.body) {
+      draft.body = body.body;
+      contentChanged = true;
+    }
+    if (typeof body.footer === 'string' && body.footer !== draft.footer) {
+      draft.footer = body.footer;
+      contentChanged = true;
+    }
+  }
+
+  if (body.step && ['chat', 'preview', 'recipients', 'review'].includes(body.step)) {
+    draft.step = body.step;
+  }
+  if (Array.isArray(body.selectedEmployeeIds)) {
+    draft.selectedEmployeeIds = Array.from(new Set(body.selectedEmployeeIds.map(String)));
+  }
+
+  if (contentChanged && !fixedTemplateApplied) {
+    if ((!draft.draftVersions || draft.draftVersions.length === 0) && (beforeDraftSnapshot.heading || beforeDraftSnapshot.body)) {
+      draft.draftVersions = [
+        {
+          versionNumber: 1,
+          revision: draft.canonicalRevision,
+          prefix: beforeDraftSnapshot.prefix,
+          title: beforeDraftSnapshot.title,
+          heading: beforeDraftSnapshot.heading,
+          body: beforeDraftSnapshot.body,
+          footer: beforeDraftSnapshot.footer,
+          source: 'ai_create',
+          summary: 'Initial draft',
+          createdAt: new Date().toISOString(),
+        },
+      ];
+    }
+
+    draft.canonicalRevision += 1;
+    draft.pendingSpellingFix = null;
+    if (draft.templateMode !== 'fixed') {
+      clearDraftTemplateApproval(draft);
+    }
+    recordDraftVersion(
+      draft,
+      body.fromManualEditor ? 'manual_edit' : 'ai_edit',
+      body.fromManualEditor ? 'Manual edit in preview' : 'Updated draft'
+    );
+    await CampaignModel.updateOne(
+      { campaignId: draft.campaignId },
+      { $set: { title: draft.title } }
+    );
+
+    if (body.fromManualEditor) {
+      const review = await analyzeManualDraftEditWithAi({
+        beforeDraft: beforeDraftSnapshot,
+        afterDraft: {
+          prefix: draft.prefix || '',
+          title: draft.title || '',
+          heading: draft.heading || '',
+          body: draft.body || '',
+          footer: draft.footer || '',
+        },
+      });
+      if (review.hasSpellingOrGrammarIssue && review.suggestedFix) {
+        draft.pendingSpellingFix = {
+          prefix: review.suggestedFix.prefix,
+          heading: review.suggestedFix.heading,
+          body: review.suggestedFix.body,
+          footer: review.suggestedFix.footer,
+          summary: review.suggestedFix.summary,
+        };
+      }
+      draft.chatMessages.push({
+        id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+        role: 'assistant',
+        content: review.replyMessage,
+        createdAt: new Date().toISOString(),
+        ...(review.hasSpellingOrGrammarIssue && review.suggestedFix
+          ? {
+              spellingFixOffer: {
+                prefix: review.suggestedFix.prefix,
+                heading: review.suggestedFix.heading,
+                body: review.suggestedFix.body,
+                footer: review.suggestedFix.footer,
+                summary: review.suggestedFix.summary,
+                applied: false,
+              },
+            }
+          : {}),
+      });
+    }
+  }
+  if ((draft.step === 'recipients' || draft.step === 'review') && draft.body.trim() && !draft.providerTemplateName) {
+    try {
+      await syncOrSubmitDraftTemplate(draft);
+    } catch (err) {
+      res.status(502).json({
+        success: false,
+        message: err instanceof Error ? err.message : 'Failed to submit template to Meta for WhatsApp approval.',
+      });
+      return;
+    }
+  }
+  draft.updatedBy = {
+    userId: req.user!.userId,
+    name: req.user!.name,
+    email: req.user!.email,
+  };
+  await draft.save();
+
+  res.json({ success: true, draft });
+});
+
+router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { message, clientRevision } = req.body as { message?: string; clientRevision?: number };
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg) {
+    res.status(400).json({ success: false, message: 'Message cannot be empty.' });
+    return;
+  }
+
+  // Snapshot canonical state at request start so stale AI responses never overwrite newer manual edits
+  const requestRevision = typeof clientRevision === 'number' ? clientRevision : draft.canonicalRevision;
+  const hasExistingDraft = Boolean(draft.heading.trim() || draft.body.trim());
+
+  // Handle pending AI spelling-fix confirmation BEFORE normal recipient-advance affirmatives
+  if (draft.pendingSpellingFix) {
+    const wantsSpellingFix =
+      isPureAffirmativeReply(cleanMsg) ||
+      (/^(?:yes,?\s*)?(?:please\s+)?(?:fix|change|apply|update|correct)\b/i.test(cleanMsg) &&
+        !applyMessageFormatting(cleanMsg, draft));
+    const rejectsSpellingFix = /^(?:no|nope|nah|keep\s+it|leave\s+it|skip|ignore|do\s*n[o']?t)/i.test(cleanMsg);
+
+    if (wantsSpellingFix) {
+      const fix = draft.pendingSpellingFix;
+      if (typeof fix.prefix === 'string') draft.prefix = fix.prefix;
+      if (typeof fix.heading === 'string') draft.heading = fix.heading;
+      if (typeof fix.body === 'string') draft.body = fix.body;
+      if (typeof fix.footer === 'string') draft.footer = fix.footer;
+      draft.pendingSpellingFix = null;
+      draft.canonicalRevision += 1;
+      draft.awaitingConfirmation = true;
+      draft.step = 'preview';
+      clearDraftTemplateApproval(draft);
+      recordDraftVersion(draft, 'ai_edit', fix.summary || 'Applied AI spelling correction');
+
+      for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
+        if (draft.chatMessages[i].spellingFixOffer) {
+          draft.chatMessages[i].spellingFixOffer!.applied = true;
+          break;
+        }
+      }
+
+      draft.chatMessages.push(
+        {
+          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          role: 'user',
+          content: cleanMsg,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          role: 'assistant',
+          content:
+            "Done — I've applied the spelling correction and updated your WhatsApp preview. Would you like any other changes or continue to recipient selection?",
+          createdAt: new Date().toISOString(),
+        }
+      );
+      draft.updatedBy = {
+        userId: req.user!.userId,
+        name: req.user!.name,
+        email: req.user!.email,
+      };
+      await draft.save();
+      res.json({ success: true, action: 'draft', providerUsed: 'demo', isDemoResponse: false, draft });
+      return;
+    }
+
+    if (rejectsSpellingFix) {
+      draft.pendingSpellingFix = null;
+      draft.chatMessages.push(
+        {
+          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          role: 'user',
+          content: cleanMsg,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          role: 'assistant',
+          content: 'No problem — keeping your wording unchanged. Let me know if you want other edits or want to continue to recipients.',
+          createdAt: new Date().toISOString(),
+        }
+      );
+      draft.updatedBy = {
+        userId: req.user!.userId,
+        name: req.user!.name,
+        email: req.user!.email,
+      };
+      await draft.save();
+      res.json({ success: true, action: 'question', providerUsed: 'demo', isDemoResponse: false, draft });
+      return;
+    }
+  }
+
+  let aiResult;
+  try {
+    aiResult = await draftOrReviseCampaignWithAi({
+      userMessage: cleanMsg,
+      currentDraft: hasExistingDraft
+        ? {
+            prefix: draft.prefix || '',
+            title: draft.title,
+            heading: draft.heading,
+            body: draft.body,
+            footer: draft.footer,
+          }
+        : null,
+      awaitingConfirmation: draft.awaitingConfirmation,
+      hasExistingDraft,
+      recentChatHistory: draft.chatMessages.slice(-10).map((m) => ({
+        role: m.role,
+        content: m.content,
+      })),
+      draftVersions: draft.draftVersions || [],
+    });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Unable to generate campaign draft.',
+    });
+    return;
+  }
+
+  // Re-fetch latest draft from MongoDB to check if a manual edit happened while AI was generating
+  const latestDraft = await CampaignDraftModel.findOne({ draftId: draft.draftId });
+  if (!latestDraft) {
+    res.status(404).json({ success: false, message: 'Draft no longer exists.' });
+    return;
+  }
+
+  if (latestDraft.canonicalRevision > requestRevision && !['show_versions', 'restore_version'].includes(aiResult.action)) {
+    res.status(409).json({
+      success: false,
+      staleRevision: true,
+      message: 'Draft was manually edited while AI was responding; newer manual revision preserved.',
+      draft: latestDraft,
+    });
+    return;
+  }
+
+  latestDraft.pendingSpellingFix = null;
+
+  if ((!latestDraft.draftVersions || latestDraft.draftVersions.length === 0) && (latestDraft.heading || latestDraft.body)) {
+    recordDraftVersion(latestDraft, 'ai_create', 'Initial template');
+  }
+
+  const userChatMsg = {
+    id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+    role: 'user' as const,
+    content: cleanMsg,
+    createdAt: new Date().toISOString(),
+  };
+
+  if (aiResult.action === 'advance_to_recipients') {
+    latestDraft.chatMessages.push(userChatMsg, {
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant' as const,
+      content: aiResult.assistantMessage,
+      createdAt: new Date().toISOString(),
+    });
+    latestDraft.step = 'recipients';
+    latestDraft.awaitingConfirmation = false;
+    try {
+      await syncOrSubmitDraftTemplate(latestDraft);
+    } catch (err) {
+      res.status(502).json({
+        success: false,
+        message: err instanceof Error ? err.message : 'Failed to submit template to Meta for WhatsApp approval.',
+      });
+      return;
+    }
+  } else if (aiResult.action === 'show_versions') {
+    const cards = [...(latestDraft.draftVersions || [])];
+    latestDraft.chatMessages.push(userChatMsg, {
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant' as const,
+      content:
+        cards.length > 0
+          ? aiResult.assistantMessage
+          : 'No saved template versions yet — once your first draft is created, every version will appear here.',
+      createdAt: new Date().toISOString(),
+      ...(cards.length > 0 ? { versionCards: cards } : {}),
+    });
+  } else if (aiResult.action === 'restore_version') {
+    const versions = latestDraft.draftVersions || [];
+    let targetVer: DraftVersionSnapshot | undefined;
+    if (aiResult.targetVersionNumber) {
+      targetVer = versions.find((v) => v.versionNumber === aiResult.targetVersionNumber);
+    } else if (versions.length >= 2) {
+      for (let i = versions.length - 1; i >= 0; i -= 1) {
+        const v = versions[i];
+        if (
+          v.prefix !== (latestDraft.prefix || '') ||
+          v.heading !== latestDraft.heading ||
+          v.body !== latestDraft.body ||
+          v.footer !== latestDraft.footer
+        ) {
+          targetVer = v;
+          break;
+        }
+      }
+      if (!targetVer) targetVer = versions[versions.length - 2];
+    }
+
+    if (!targetVer) {
+      latestDraft.chatMessages.push(userChatMsg, {
+        id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+        role: 'assistant' as const,
+        content:
+          versions.length <= 1
+            ? 'You are currently viewing the first saved template version — there are no earlier versions to revert to yet.'
+            : `Version #${aiResult.targetVersionNumber || ''} was not found. Ask me to "show previous templates" to view all saved cards.`,
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      latestDraft.prefix = targetVer.prefix || '';
+      latestDraft.title = targetVer.title;
+      latestDraft.heading = targetVer.heading;
+      latestDraft.body = targetVer.body;
+      latestDraft.footer = targetVer.footer;
+      latestDraft.step = 'preview';
+      latestDraft.awaitingConfirmation = true;
+      latestDraft.canonicalRevision += 1;
+      clearDraftTemplateApproval(latestDraft);
+      recordDraftVersion(latestDraft, 'restore', `Reverted to Version #${targetVer.versionNumber}`);
+      await CampaignModel.updateOne(
+        { campaignId: latestDraft.campaignId },
+        { $set: { title: latestDraft.title } }
+      );
+      latestDraft.chatMessages.push(userChatMsg, {
+        id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+        role: 'assistant' as const,
+        content: `Restored Version #${targetVer.versionNumber} (${targetVer.heading || targetVer.title}) into your WhatsApp preview. Would you like further edits or continue to recipient selection?`,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  } else if (aiResult.action === 'draft') {
+    const isInitial = (latestDraft.draftVersions || []).length === 0 && !hasExistingDraft;
+    latestDraft.prefix = aiResult.prefix;
+    latestDraft.title = aiResult.title;
+    latestDraft.heading = aiResult.heading;
+    latestDraft.body = aiResult.body;
+    latestDraft.footer = aiResult.footer;
+    latestDraft.step = 'preview';
+    latestDraft.awaitingConfirmation = true;
+    latestDraft.canonicalRevision += 1;
+    clearDraftTemplateApproval(latestDraft);
+    recordDraftVersion(latestDraft, isInitial ? 'ai_create' : 'ai_edit', isInitial ? 'Initial AI draft' : cleanMsg.slice(0, 80));
+    await CampaignModel.updateOne(
+      { campaignId: latestDraft.campaignId },
+      { $set: { title: latestDraft.title } }
+    );
+    latestDraft.chatMessages.push(userChatMsg, {
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant' as const,
+      content: aiResult.assistantMessage,
+      createdAt: new Date().toISOString(),
+    });
+  } else {
+    // Question state
+    latestDraft.awaitingConfirmation = false;
+    latestDraft.chatMessages.push(userChatMsg, {
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant' as const,
+      content: aiResult.assistantMessage,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  latestDraft.updatedBy = {
+    userId: req.user!.userId,
+    name: req.user!.name,
+    email: req.user!.email,
+  };
+  await latestDraft.save();
+
+  res.json({
+    success: true,
+    action: aiResult.action,
+    providerUsed: aiResult.providerUsed,
+    isDemoResponse: aiResult.isDemoResponse,
+    draft: latestDraft,
+  });
+});
+
+// Restore a specific historical template version by clicking a version card in chat
+router.post('/drafts/:draftId/versions/:versionNumber/restore', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const verNum = Number(req.params.versionNumber);
+  const target = (draft.draftVersions || []).find((v) => v.versionNumber === verNum);
+  if (!target) {
+    res.status(404).json({ success: false, message: `Template version #${verNum} not found.` });
+    return;
+  }
+
+  draft.prefix = target.prefix || '';
+  draft.title = target.title || draft.title;
+  draft.heading = target.heading;
+  draft.body = target.body;
+  draft.footer = target.footer;
+  draft.step = 'preview';
+  draft.awaitingConfirmation = true;
+  draft.pendingSpellingFix = null;
+  draft.canonicalRevision += 1;
+  clearDraftTemplateApproval(draft);
+  recordDraftVersion(draft, 'restore', `Selected Version #${target.versionNumber}`);
+
+  draft.chatMessages.push(
+    {
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'user',
+      content: `Chose Version #${target.versionNumber}: ${target.heading || target.title}`,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: `Great choice! I've updated the right-side preview with Version #${target.versionNumber} (${target.heading || target.title}). Would you like to edit anything else or continue to recipient selection?`,
+      createdAt: new Date().toISOString(),
+    }
+  );
+
+  draft.updatedBy = {
+    userId: req.user!.userId,
+    name: req.user!.name,
+    email: req.user!.email,
+  };
+  await CampaignModel.updateOne(
+    { campaignId: draft.campaignId },
+    { $set: { title: draft.title } }
+  );
+  await draft.save();
+
+  res.json({ success: true, draft });
+});
+
+// 7. Templates & Confirmed Campaign Runs
+router.get('/templates', authenticate, async (_req: AuthRequest, res: Response) => {
+  try {
+    const templates = await WatiAdapter.listTemplates();
+    res.json({ success: true, templates });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Failed to load templates.',
+    });
+  }
+});
+
+const ConfirmRunSchema = z.object({
+  draftId: z.string().min(1),
+  sendMode: z.enum(['now', 'schedule']),
+  scheduledLocalDateTime: z.string().optional(),
+  confirmationIdempotencyKey: z.string().min(6).max(120),
+  demoSimulatePending: z.boolean().optional(),
+  demoApprovalDelayMs: z.number().int().min(0).max(120000).optional(),
+});
+
+router.post('/runs', authenticate, async (req: AuthRequest, res: Response) => {
+  const parsedBody = ConfirmRunSchema.safeParse(req.body);
+  if (!parsedBody.success) {
+    res.status(400).json({
+      success: false,
+      message: 'Invalid campaign confirmation payload.',
+      issues: parsedBody.error.issues,
+    });
+    return;
+  }
+
+  const input = parsedBody.data;
+
+  // Idempotent replay check (protects against double clicks & client retries)
+  const existingRun = await CampaignRunModel.findOne({
+    confirmationIdempotencyKey: input.confirmationIdempotencyKey,
+  }).lean();
+  if (existingRun) {
+    res.json({
+      success: true,
+      idempotentReplay: true,
+      run: existingRun,
+    });
+    return;
+  }
+
+  const draft = await CampaignDraftModel.findOne({ draftId: input.draftId });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Campaign draft not found.' });
+    return;
+  }
+
+  if (!draft.body.trim()) {
+    res.status(400).json({ success: false, message: 'Campaign message body cannot be empty.' });
+    return;
+  }
+
+  let requestedSendAt = new Date();
+  if (input.sendMode === 'schedule') {
+    if (!input.scheduledLocalDateTime) {
+      res.status(400).json({ success: false, message: 'Scheduled date and time are required.' });
+      return;
+    }
+    const utcDate = parseLocalDateTimeToUtc(input.scheduledLocalDateTime, ENV.APP_TIMEZONE);
+    if (!utcDate) {
+      res.status(400).json({ success: false, message: 'Invalid scheduled date/time format.' });
+      return;
+    }
+    if (utcDate.getTime() <= Date.now()) {
+      res.status(400).json({
+        success: false,
+        message: 'Scheduled time must be in the future (' + ENV.APP_TIMEZONE + ').',
+      });
+      return;
+    }
+    requestedSendAt = utcDate;
+  }
+
+  // Resolve and validate audience snapshot + deduplicate normalized phones
+  const audience = await resolveAndValidateAudience(draft.selectedEmployeeIds);
+  if (audience.uniqueRecipients.length === 0) {
+    res.status(400).json({
+      success: false,
+      message: 'At least one eligible recipient with a valid opted-in WhatsApp number is required.',
+    });
+    return;
+  }
+
+  // Reuse existing MessageVersion when "Use again" locked the message, or create immutable MessageVersion
+  let messageVersionId = draft.sourceMessageVersionId;
+  let templateResolution: Awaited<ReturnType<typeof WatiAdapter.resolveOrSubmitTemplate>>;
+
+  if (draft.isMessageLocked && messageVersionId) {
+    const existingVer = await MessageVersionModel.findOne({ versionId: messageVersionId }).lean();
+    if (!existingVer) {
+      res.status(404).json({ success: false, message: 'Locked message version not found.' });
+      return;
+    }
+    const existingSynced = existingVer.providerTemplateName
+      ? await WatiAdapter.syncTemplateStatus(existingVer.providerTemplateName)
+      : null;
+    if (existingSynced && existingVer.providerTemplateName) {
+      templateResolution = {
+        templateName: existingVer.providerTemplateName,
+        status: existingSynced.status,
+        compiledText: existingVer.compiledText,
+        parameters: existingVer.parameters || [],
+        contentHash: existingVer.contentHash,
+        reusedExisting: true,
+        rejectionReason: existingSynced.rejectionReason,
+      };
+    } else {
+      templateResolution = await WatiAdapter.resolveOrSubmitTemplate({
+        prefix: existingVer.prefix || '',
+        title: existingVer.title,
+        heading: existingVer.heading,
+        body: existingVer.body,
+        footer: existingVer.footer,
+        templateMode: existingVer.templateMode,
+        fixedTemplateName: existingVer.templateMode === 'fixed' ? existingVer.providerTemplateName : undefined,
+        parameters: existingVer.parameters,
+        demoSimulatePending: WatiAdapter.isDemoMode() ? input.demoSimulatePending : undefined,
+        demoApprovalDelayMs: WatiAdapter.isDemoMode() ? input.demoApprovalDelayMs : undefined,
+      });
+    }
+  } else {
+    templateResolution = await WatiAdapter.resolveOrSubmitTemplate({
+      prefix: draft.prefix || '',
+      title: draft.title,
+      heading: draft.heading,
+      body: draft.body,
+      footer: draft.footer,
+      templateMode: draft.templateMode,
+      fixedTemplateName: draft.fixedTemplateName,
+      demoSimulatePending: WatiAdapter.isDemoMode() ? input.demoSimulatePending : undefined,
+      demoApprovalDelayMs: WatiAdapter.isDemoMode() ? input.demoApprovalDelayMs : undefined,
+    });
+
+    messageVersionId = `mver_${crypto.randomUUID().slice(0, 12)}`;
+    await MessageVersionModel.create({
+      versionId: messageVersionId,
+      campaignId: draft.campaignId,
+      prefix: draft.prefix || '',
+      title: draft.title,
+      heading: draft.heading,
+      body: draft.body,
+      footer: draft.footer,
+      templateMode: draft.templateMode,
+      providerTemplateName: templateResolution.templateName,
+      lockedHeader: draft.lockedHeader,
+      lockedBodyPrefix: draft.lockedBodyPrefix,
+      lockedBodySuffix: draft.lockedBodySuffix,
+      lockedFooter: draft.lockedFooter,
+      parameters: templateResolution.parameters,
+      compiledText: templateResolution.compiledText,
+      contentHash: templateResolution.contentHash,
+      createdBy: {
+        userId: req.user!.userId,
+        name: req.user!.name,
+        email: req.user!.email,
+      },
+    });
+  }
+
+  const isTemplateRejected = CAMPAIGN_RULES.dispatchRules.rejectedTemplateStatuses.includes(
+    templateResolution.status
+  );
+  const isTemplateUsable = CAMPAIGN_RULES.dispatchRules.usableTemplateStatuses.includes(
+    templateResolution.status
+  );
+
+  let initialStatus: 'Scheduled' | 'Queued' | 'Needs attention' =
+    input.sendMode === 'schedule' ? 'Scheduled' : 'Queued';
+  let holdReason: string | undefined;
+  let actionableError: string | undefined;
+  let providerDiagnostics: string | undefined;
+
+  if (isTemplateRejected) {
+    initialStatus = 'Needs attention';
+    actionableError = 'This message needs revision before it can be sent.';
+    providerDiagnostics = templateResolution.rejectionReason || `Template status: ${templateResolution.status}`;
+  } else if (!isTemplateUsable) {
+    holdReason = 'awaiting_template_approval';
+  }
+
+  const runId = `run_${crypto.randomUUID().slice(0, 12)}`;
+  const confirmedAt = new Date();
+
+  if (campaignRunChanges.has(draft.campaignId)) {
+    res.status(409).json({ success: false, message: 'A campaign operation is in progress. Try again shortly.' });
+    return;
+  }
+  campaignRunChanges.add(draft.campaignId);
+  let createdRun;
+  try {
+    if (!await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+      res.status(404).json({ success: false, message: 'Campaign not found.' });
+      return;
+    }
+    createdRun = await CampaignRunModel.create({
+      runId,
+      campaignId: draft.campaignId,
+      messageVersionId,
+      title: draft.title,
+      status: initialStatus,
+      requestedSendAt,
+      confirmedBy: {
+        userId: req.user!.userId,
+        name: req.user!.name,
+        email: req.user!.email,
+        role: req.user!.role,
+      },
+      confirmedAt,
+      confirmationIdempotencyKey: input.confirmationIdempotencyKey,
+      providerTemplateName: templateResolution.templateName,
+      providerTemplateStatus: templateResolution.status,
+      holdReason,
+      actionableError,
+      providerDiagnostics,
+      departmentSnapshot: audience.departmentSnapshot,
+      audienceStats: audience.audienceStats,
+      exclusionsSummary: audience.exclusionsSummary,
+      metrics: {
+        totalDestinations: audience.uniqueRecipients.length,
+        sentCount: 0,
+        deliveredCount: 0,
+        readCount: 0,
+        failedCount: 0,
+        replyCount: 0,
+      },
+      isDemo: WatiAdapter.isDemoMode(),
+      demoSimulateApprovalDelayMs: WatiAdapter.isDemoMode() ? input.demoApprovalDelayMs : undefined,
+    });
+  } catch (err: unknown) {
+    // Handle concurrent double-click race hitting unique confirmationIdempotencyKey
+    if ((err as { code?: number })?.code === 11000) {
+      const winner = await CampaignRunModel.findOne({
+        confirmationIdempotencyKey: input.confirmationIdempotencyKey,
+      }).lean();
+      if (winner) {
+        res.json({ success: true, idempotentReplay: true, run: winner });
+        return;
+      }
+    }
+    throw err;
+  } finally {
+    campaignRunChanges.delete(draft.campaignId);
+  }
+
+  // Persist indexed RunRecipient records before dispatch
+  const recipientDocs = audience.uniqueRecipients.map((r) => ({
+    recipientRecordId: `rrec_${crypto.randomUUID().slice(0, 14)}`,
+    runId,
+    campaignId: draft.campaignId,
+    employeeId: r.employeeId,
+    selectionNumber: r.selectionNumber,
+    employeeName: r.name,
+    departmentSnapshot: r.department,
+    designationSnapshot: r.designation,
+    normalizedPhone: r.normalizedPhone,
+    maskedPhone: r.maskedPhone,
+    localMessageId: `${runId}_${r.employeeId}`,
+    status: 'pending' as const,
+    retryCount: 0,
+  }));
+
+  if (recipientDocs.length > 0) {
+    await RunRecipientModel.insertMany(recipientDocs, { ordered: false });
+  }
+
+  // Mark draft converted & update Campaign pointer
+  draft.status = 'converted';
+  draft.step = 'review';
+  await draft.save();
+
+  await CampaignModel.updateOne(
+    { campaignId: draft.campaignId },
+    {
+      $set: {
+        title: draft.title,
+        latestRunId: runId,
+        latestMessageVersionId: messageVersionId,
+      },
+      $unset: { latestDraftId: '' },
+    }
+  );
+
+  await AuditLogModel.create({
+    actorId: req.user!.userId,
+    actorName: req.user!.name,
+    actorRole: req.user!.role,
+    action: 'CAMPAIGN_RUN_CONFIRMED',
+    resourceType: 'CampaignRun',
+    resourceId: runId,
+    details: `Confirmed run (${input.sendMode}) for ${recipientDocs.length} unique recipients across ${audience.departmentSnapshot.length} department(s).`,
+  });
+
+  // Wake Rust dispatcher asynchronously
+  void wakeRustDispatcher();
+
+  res.status(201).json({
+    success: true,
+    run: createdRun,
+  });
+});
+
+// 8. Reports & AI Report Questions
+function findReportsCampaign() {
+  return CampaignModel.findOne({ title: /^Pongal Celebration(?: Notification)?$/i, deletedAt: null })
+    .sort({ updatedAt: -1 })
+    .select('campaignId title')
+    .lean();
+}
+
+router.get('/reports', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const range = req.query.range ? String(req.query.range) : 'this_month';
+    const from = req.query.from ? String(req.query.from) : undefined;
+    const to = req.query.to ? String(req.query.to) : undefined;
+    const department = req.query.department ? String(req.query.department) : undefined;
+    const campaign = await findReportsCampaign();
+    const campaignId = campaign?.campaignId ?? 'no-reports-campaign';
+    const granularity = req.query.granularity === 'month' ? 'month' : 'day';
+
+    const [analytics, departmentsList] = await Promise.all([
+      getDashboardAndReportAnalytics({ range, from, to, department, campaignId, granularity }),
+      EmployeeModel.distinct('department'),
+    ]);
+
+    res.json({
+      success: true,
+      ...analytics,
+      filters: {
+        campaigns: campaign ? [{ campaignId: campaign.campaignId, title: campaign.title }] : [],
+        departments: departmentsList.sort(),
+      },
+    });
+  } catch (err) {
+    res.status(400).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Invalid report parameters.',
+    });
+  }
+});
+
+router.get('/reports/runs/:runId', authenticate, async (req: AuthRequest, res: Response) => {
+  const runId = String(req.params.runId);
+  const run = await CampaignRunModel.findOne({ runId }).lean();
+  if (!run) {
+    res.status(404).json({ success: false, message: 'Campaign run not found.' });
+    return;
+  }
+
+  const [version, recipients, replies] = await Promise.all([
+    MessageVersionModel.findOne({ versionId: run.messageVersionId }).lean(),
+    RunRecipientModel.find({ runId }).sort({ selectionNumber: 1 }).lean(),
+    InboundReplyModel.find({ runId }).sort({ repliedAt: -1 }).lean(),
+  ]);
+
+  const replyByRecipientId = new Map(
+    replies.filter((rep) => rep.runRecipientId).map((rep) => [rep.runRecipientId!, rep])
+  );
+
+  const failureMap = new Map<string, { reason: string; category: string; count: number }>();
+  const mappedRecipients = recipients.map((r) => {
+    const rep = replyByRecipientId.get(r.recipientRecordId);
+    const cleanLastError = sanitizeUserError(r.lastError);
+    if (r.status === 'failed') {
+      const reason = cleanLastError || 'WhatsApp delivery failed';
+      const category = r.failureCategory || 'gateway_error';
+      const key = `${category}::${reason}`;
+      const cur = failureMap.get(key);
+      if (cur) cur.count += 1;
+      else failureMap.set(key, { reason, category, count: 1 });
+    }
+    return {
+      recipientRecordId: r.recipientRecordId,
+      selectionNumber: r.selectionNumber,
+      employeeId: r.employeeId,
+      employeeName: r.employeeName,
+      department: r.departmentSnapshot,
+      designation: r.designationSnapshot,
+      maskedPhone: r.maskedPhone,
+      status: r.status,
+      sentAtIst: formatIstDisplay(r.sentAt),
+      deliveredAtIst: formatIstDisplay(r.deliveredAt),
+      readAtIst: formatIstDisplay(r.readAt),
+      failedAtIst: formatIstDisplay(r.failedAt),
+      repliedAtIst: formatIstDisplay(r.repliedAt),
+      lastErrorCode: r.lastErrorCode,
+      failureCategory: r.failureCategory,
+      lastError: cleanLastError,
+      replyText: rep?.replyText,
+    };
+  });
+
+  res.json({
+    success: true,
+    run: {
+      ...run,
+      providerDiagnostics: sanitizeUserError(run.providerDiagnostics),
+      requestedSendAtIst: formatIstDisplay(run.requestedSendAt),
+      actualStartedAtIst: formatIstDisplay(run.actualStartedAt),
+      completedAtIst: formatIstDisplay(run.completedAt),
+    },
+    messageVersion: version,
+    exclusionsSummary: run.exclusionsSummary || [],
+    failureBreakdown: Array.from(failureMap.values()),
+    recipients: mappedRecipients,
+  });
+});
+
+router.post('/reports/ask', authenticate, async (req: AuthRequest, res: Response) => {
+  const { question } = req.body as { question?: string };
+  if (!question || !String(question).trim()) {
+    res.status(400).json({ success: false, message: 'Please enter a reporting question.' });
+    return;
+  }
+  try {
+    const campaign = await findReportsCampaign();
+    const answer = await answerReportQuestion(String(question), {
+      campaignId: campaign?.campaignId ?? 'no-reports-campaign',
+      title: campaign?.title ?? 'Pongal Celebration',
+    });
+    res.json({ success: true, ...answer });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Unable to answer reporting question.',
+    });
+  }
+});
+
+// 9. WATI Webhook proxy (forwards to Rust webhook processor so either URL works)
+router.post('/webhooks/wati', async (req: Request, res: Response) => {
+  try {
+    const sig = req.headers['x-wati-signature'] || req.headers['x-hub-signature-256'] || '';
+    const secretHeader = req.headers['x-webhook-secret'] || '';
+    console.log(
+      `[Webhook Proxy] Forwarding WATI webhook eventType=${String((req.body as { eventType?: string })?.eventType || 'unknown')} sender=${redactPhoneForLogs((req.body as { waId?: string })?.waId)}`
+    );
+    const upstream = await fetch(`${ENV.RUST_DISPATCHER_URL}/webhooks/wati`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(sig ? { 'x-wati-signature': String(sig) } : {}),
+        ...(secretHeader ? { 'x-webhook-secret': String(secretHeader) } : {}),
+      },
+      body: JSON.stringify(req.body),
+    });
+    const text = await upstream.text();
+    res.status(upstream.status).type('application/json').send(text);
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Rust webhook service unavailable.',
+    });
+  }
+});
+
+// 10. Explicit Demo Mode Test Endpoints (Strictly disabled when WATI_MODE=live)
+router.post('/demo/templates/:templateName/review', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!WatiAdapter.isDemoMode()) {
+    res.status(403).json({ success: false, message: 'Demo template review is disabled in live mode.' });
+    return;
+  }
+  const { status, reason } = req.body as { status?: 'APPROVED' | 'REJECTED'; reason?: string };
+  const templateName = String(req.params.templateName);
+
+  const nextStatus = status === 'REJECTED' ? 'REJECTED' : 'APPROVED';
+  const payload = {
+    eventType: 'templateReviewed',
+    id: `demo_review_${crypto.randomUUID().slice(0, 10)}`,
+    templateName,
+    statusString: nextStatus,
+    newTemplateStatus: nextStatus === 'APPROVED' ? 2 : 3,
+    reason: reason || (nextStatus === 'REJECTED' ? 'Rejected in demo verification' : null),
+    timestamp: new Date().toISOString(),
+  };
+
+  const upstream = await fetch(`${ENV.RUST_DISPATCHER_URL}/webhooks/wati`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await upstream.json().catch(() => ({}));
+  res.status(upstream.status).json({ success: upstream.ok, payload, rustResult: data });
+});
+
+router.post('/demo/runs/:runId/simulate-webhooks', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!WatiAdapter.isDemoMode()) {
+    res.status(403).json({ success: false, message: 'Demo webhook simulation is disabled in live mode.' });
+    return;
+  }
+  const runId = String(req.params.runId);
+  const recipients = await RunRecipientModel.find({ runId }).sort({ selectionNumber: 1 }).lean();
+  if (recipients.length === 0) {
+    res.status(404).json({ success: false, message: 'No recipients found for run.' });
+    return;
+  }
+
+  let simulatedEvents = 0;
+  for (let i = 0; i < recipients.length; i++) {
+    const rec = recipients[i];
+    if (!rec.providerMessageId && !rec.localMessageId) continue;
+
+    // Delivered
+    const delivPayload = {
+      eventType: 'sentMessageDELIVERED_v2',
+      id: `demo_deliv_${rec.localMessageId}`,
+      localMessageId: rec.localMessageId,
+      whatsappMessageId: rec.providerMessageId,
+      statusString: 'Delivered',
+      timestamp: new Date().toISOString(),
+    };
+    await fetch(`${ENV.RUST_DISPATCHER_URL}/webhooks/wati`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(delivPayload),
+    });
+    simulatedEvents += 1;
+
+    // 70% Read
+    if (i % 10 < 7) {
+      await fetch(`${ENV.RUST_DISPATCHER_URL}/webhooks/wati`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          eventType: 'sentMessageREAD_v2',
+          id: `demo_read_${rec.localMessageId}`,
+          localMessageId: rec.localMessageId,
+          whatsappMessageId: rec.providerMessageId,
+          statusString: 'Read',
+          timestamp: new Date().toISOString(),
+        }),
+      });
+      simulatedEvents += 1;
+    }
+
+    // 20% Reply with exact replyContextId
+    if (i % 5 === 0 && rec.providerMessageId) {
+      await fetch(`${ENV.RUST_DISPATCHER_URL}/webhooks/wati`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          eventType: 'message',
+          id: `demo_reply_${rec.localMessageId}`,
+          whatsappMessageId: `wamid.reply.${rec.localMessageId}`,
+          replyContextId: rec.providerMessageId,
+          waId: rec.normalizedPhone.replace('+', ''),
+          senderName: rec.employeeName,
+          text: 'Noted, will attend.',
+          timestamp: new Date().toISOString(),
+        }),
+      });
+      simulatedEvents += 1;
+    }
+  }
+
+  res.json({ success: true, simulatedEvents });
+});
+
+export default router;

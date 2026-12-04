@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "version": "1.0.0",
+  "appName": "MAPIMS WhatsApp Campaigns",
+  "timezoneDefault": "Asia/Kolkata",
+  "weekStartsOn": "Monday",
+  "dispatchRules": {
+    "requireTemplateUsable": true,
+    "requireScheduledTimeArrived": true,
+    "usableTemplateStatuses": ["APPROVED"],
+    "pendingTemplateStatuses": ["PENDING", "PENDING_INTERNAL", "DRAFT", "SUBMITTED"],
+    "rejectedTemplateStatuses": ["REJECTED", "DISABLED", "PAUSED", "DELETED"],
+    "claimableRunStatuses": ["Scheduled", "Queued"],
+    "activeRunStatuses": ["Sending"],
+    "launchedRunStatusesForReporting": ["Sending", "Completed", "Partially failed", "Needs attention"],
+    "excludedFromLaunchedKpiStatuses": ["Draft", "Scheduled", "Queued", "Cancelled"],
+    "userFacingStatuses": [
+      "Draft",
+      "Scheduled",
+      "Queued",
+      "Sending",
+      "Completed",
+      "Partially failed",
+      "Needs attention"
+    ]
+  },
+  "recipientEligibility": {
+    "requireActive": true,
+    "allowedConsentStatuses": ["Opted-In"],
+    "excludedConsentStatuses": ["Opted-Out", "Pending Verification", "Unknown"],
+    "defaultCountryCode": "91",
+    "validE164Regex": "^\\+91[6-9]\\d{9}$",
+    "deduplicateByNormalizedPhone": true
+  },
+  "retryAndConcurrency": {
+    "maxConcurrentSends": 8,
+    "schedulerPollIntervalMs": 1500,
+    "maxRetries": 3,
+    "backoffSeconds": [2, 5, 15],
+    "requestTimeoutMs": 12000,
+    "reconcileOnUncertainTimeout": true,
+    "nonRetryableMetaErrorCodes": ["131026", "131049", "130472", "131051", "131047"]
+  },
+  "parameterSanitization": {
+    "replaceNewlinesAndTabsWithSpace": true,
+    "collapseConsecutiveSpaces": true,
+    "maxParamLength": 1024
+  },
+  "replyAttribution": {
+    "requireExactContextMatch": true,
+    "matchFields": ["replyContextId", "localMessageId"],
+    "leaveAmbiguousUnattributed": true,
+    "optOutKeywords": ["STOP", "UNSUBSCRIBE", "CANCEL"]
+  },
+  "metricsDefinitions": {
+    "sentTimestampField": "sentAt",
+    "readTimestampField": "readAt",
+    "failedTimestampField": "failedAt",
+    "replyTimestampField": "repliedAt",
+    "launchedTimestampField": "actualStartedAt",
+    "countOneRunPerTargetedDepartment": true
+  }
+}
+

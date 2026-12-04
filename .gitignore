@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build & TypeScript artifacts
+dist/
+build/
+target/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Logs & temp files
+*.log
+*.tmp
+*.bak
+*.pid
+
+# Verification screenshots & OS clutter
+design-screenshots/
+.DS_Store
+Thumbs.db
