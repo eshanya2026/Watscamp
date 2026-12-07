@@ -215,6 +215,137 @@ body {
   animation: typing-dot 1.2s infinite ease-in-out 0.32s;
 }
 
+@keyframes radar-ping {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.75;
+  }
+  75%, 100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.live-radar-ring {
+  animation: radar-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes live-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.live-progress-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+  animation: live-shimmer 1.7s infinite ease-in-out;
+}
+
+@keyframes live-border-glow {
+  0%, 100% {
+    box-shadow: 0 6px 20px -4px rgba(7, 71, 66, 0.16), 0 0 0 1px rgba(7, 71, 66, 0.14);
+  }
+  50% {
+    box-shadow: 0 10px 26px -4px rgba(13, 107, 99, 0.28), 0 0 0 1px rgba(13, 107, 99, 0.32);
+  }
+}
+
+.live-card-active {
+  animation: live-border-glow 2.6s ease-in-out infinite;
+}
+
+@keyframes metric-pop {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.anim-metric-pop {
+  animation: metric-pop 320ms var(--ease-ui) both;
+}
+
+.login-connection-signal {
+  opacity: 0;
+  stroke-dasharray: 16 84;
+}
+
+@keyframes login-connection-signal {
+  0% {
+    opacity: 0;
+    stroke-dashoffset: 16;
+  }
+  4%, 18% {
+    opacity: 1;
+  }
+  24%, 100% {
+    opacity: 0;
+    stroke-dashoffset: -100;
+  }
+}
+
+@keyframes login-connection-send {
+  6% {
+    fill: #238d80;
+    filter: drop-shadow(0 0 6px #81e6c4);
+  }
+  19%, 100% {
+    fill: #187770;
+    filter: none;
+  }
+}
+
+@keyframes login-connection-receive {
+  9% {
+    color: #81e6c4;
+    filter: drop-shadow(0 0 5px #81e6c4);
+  }
+  20%, 100% {
+    color: #9cc5c5;
+    filter: none;
+  }
+}
+
+@keyframes login-orb {
+  0%, 100% {
+    transform: scale(1) translate(0px, 0px);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.12) translate(10px, -12px);
+    opacity: 0.85;
+  }
+}
+
+.login-orb {
+  animation: login-orb 7s ease-in-out infinite;
+}
+
+@keyframes login-gradient-pan {
+  0%, 100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
+.login-gradient-pan {
+  background-size: 200% 200%;
+  animation: login-gradient-pan 12s ease infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -11,11 +11,21 @@ import {
   REMOVE_OM_SAKTHI_RE,
   buildRelativeCalendarContext,
   draftOrReviseCampaignWithAi,
+  isCampaignHistoryRequest,
+  isExplicitProceedCommand,
   isPureAffirmativeReply,
   normalizeDraftEnglish,
 } from '../services/ai/aiService.js';
 import { applyMessageFormatting } from '../services/ai/messageFormatting.js';
 import { buildWhatsAppTemplateText, compileMessageText, computeMessageContentHash, getUtilityTemplateState } from '../services/wati/watiAdapter.js';
+import { buildMatchedSpokenReply, detectSpokenLanguage, resolveVoiceProfile, synthesizeVoiceReply } from '../services/voice/voiceService.js';
+import {
+  matchEmployeesByIdentifier,
+  parseOrdinalSelection,
+  resolveDepartmentName,
+  resolveScheduleDateTimeText,
+  splitMemberQueries,
+} from '../services/ai/recipientAssistantService.js';
 import {
   CAMPAIGN_RULES,
   evaluateEmployeeEligibility,
@@ -72,12 +82,34 @@ test('resolveDateRange handles Asia/Kolkata midnight and Monday-start week bound
   assert.equal(week.toDate, '2026-12-06');   // Sunday
 });
 
-test('isPureAffirmativeReply only triggers on pure confirmation without edit instructions', () => {
+test('isPureAffirmativeReply only triggers on pure confirmation without edit instructions', async () => {
   assert.equal(isPureAffirmativeReply('OK'), true);
   assert.equal(isPureAffirmativeReply('yes'), true);
   assert.equal(isPureAffirmativeReply('proceed'), true);
+  assert.equal(isPureAffirmativeReply('ok template'), true);
+  assert.equal(isPureAffirmativeReply('proceed campaign'), true);
+  assert.equal(isPureAffirmativeReply('Proceed to the next step'), true);
+  assert.equal(isPureAffirmativeReply('Proceed பண்ணிடலாம் next step-க்கு.'), true);
+  assert.equal(isExplicitProceedCommand('Proceed பண்ணிடலாம் next step-க்கு.'), true);
+  assert.equal(isExplicitProceedCommand('Let\'s move to the next step'), true);
+  assert.equal(isExplicitProceedCommand('OK'), false);
   assert.equal(isPureAffirmativeReply('OK, change the venue to the seminar hall'), false);
   assert.equal(isPureAffirmativeReply('Yes please add 4 PM'), false);
+  assert.equal(isPureAffirmativeReply('Proceed but change the footer'), false);
+
+  const advance = await draftOrReviseCampaignWithAi({
+    currentDraft: {
+      prefix: 'Om Sakthi',
+      title: 'Christmas Celebration',
+      heading: 'Christmas Celebration — 25 Dec 2026',
+      body: 'All staff are invited to join our Christmas celebration.',
+      footer: 'Adhiparasakthi Hospitals',
+    },
+    hasExistingDraft: true,
+    awaitingConfirmation: false,
+    userMessage: 'Proceed பண்ணிடலாம் next step-க்கு.',
+  });
+  assert.equal(advance.action, 'advance_to_recipients');
 });
 
 test('shared campaign rules normalize phones, sanitize params, and redact logs', () => {
@@ -285,4 +317,271 @@ test('APPROVED requires a verified Utility category before sending', () => {
   assert.equal(getUtilityTemplateState({ status: 'APPROVED' }).status, 'PENDING');
   assert.equal(getUtilityTemplateState({ status: 'APPROVED', category: 'utility' }).status, 'APPROVED');
   assert.equal(getUtilityTemplateState({ status: 'REJECTED', category: 'UTILITY', reason: 'Provider reason' }).rejectionReason, 'Provider reason');
+});
+
+test('detectSpokenLanguage identifies Tamil script, Tanglish, English, and explicit overrides', () => {
+  assert.equal(detectSpokenLanguage('நாளை காலை கூட்டம் அறிவிப்பு உருவாக்கு'), 'ta');
+  assert.equal(detectSpokenLanguage('Naalaiku evening auditorium-la meeting podu'), 'ta');
+  assert.equal(detectSpokenLanguage('Footer la Adhiparasakthi Hospitals podunga'), 'ta');
+  assert.equal(detectSpokenLanguage('Create a staff meeting notice for tomorrow', 'tamil'), 'ta');
+  assert.equal(detectSpokenLanguage('Remind all nursing staff about the 4 PM briefing'), 'en');
+  assert.equal(detectSpokenLanguage('Remind all nursing staff', undefined, 'ta'), 'ta');
+  assert.equal(detectSpokenLanguage('நாளை கூட்டம்', undefined, 'en'), 'en');
+  assert.deepEqual(resolveVoiceProfile('ta'), {
+    voiceProfile: 'tamil-female',
+    gender: 'female',
+    verbaLanguage: 'ta-IN',
+    verbaLang: 'ta',
+    verbaVoice: 'female',
+  });
+});
+
+test('synthesizeVoiceReply tries Sarvam Bulbul v3 first and falls back cleanly or reports diagnostics', async () => {
+  const sarvamOk = await synthesizeVoiceReply({
+    text: 'வணக்கம், டெம்ப்ளேட் தயார்.',
+    language: 'ta',
+    providerOverride: 'auto',
+    sarvamSynthesizer: async () => ({ audioBase64: 'UklGRg==', mimeType: 'audio/wav' }),
+    verbaSynthesizer: async () => {
+      throw new Error('Should not reach Verba when Sarvam succeeds');
+    },
+    geminiSynthesizer: async () => {
+      throw new Error('Should not reach Gemini when Sarvam succeeds');
+    },
+  });
+  assert.equal(sarvamOk.providerUsed, 'sarvam');
+  assert.equal(sarvamOk.voiceProfile, 'tamil-female');
+  assert.equal(sarvamOk.audioBase64, 'UklGRg==');
+  assert.equal(sarvamOk.ttsWarning, undefined);
+
+  const fallbackToGemini = await synthesizeVoiceReply({
+    text: 'Draft ready.',
+    language: 'en',
+    providerOverride: 'auto',
+    sarvamSynthesizer: async () => {
+      throw new Error('SARVAM_API_KEY is not configured');
+    },
+    geminiSynthesizer: async () => ({ audioBase64: 'AAAA', mimeType: 'audio/wav' }),
+  });
+  assert.equal(fallbackToGemini.providerUsed, 'gemini');
+  assert.equal(fallbackToGemini.audioBase64, 'AAAA');
+  assert.match(fallbackToGemini.ttsWarning || '', /SARVAM_API_KEY/);
+
+  const directGemini = await synthesizeVoiceReply({
+    text: 'Hello',
+    language: 'en',
+    providerOverride: 'gemini',
+    sarvamSynthesizer: async () => {
+      throw new Error('Sarvam should not run when Gemini explicitly chosen');
+    },
+    geminiSynthesizer: async () => ({ audioBase64: 'R0VN', mimeType: 'audio/wav' }),
+  });
+  assert.equal(directGemini.providerUsed, 'gemini');
+  assert.equal(directGemini.ttsWarning, undefined);
+
+  const bothFailed = await synthesizeVoiceReply({
+    text: 'வணக்கம்',
+    language: 'ta',
+    providerOverride: 'auto',
+    sarvamSynthesizer: async () => {
+      throw new Error('Sarvam missing key');
+    },
+    geminiSynthesizer: async () => {
+      throw new Error('Gemini billing disabled');
+    },
+  });
+  assert.equal(bothFailed.providerUsed, 'none');
+  assert.equal(bothFailed.audioBase64, null);
+  assert.match(bothFailed.ttsWarning || '', /Sarvam missing key/);
+  assert.match(bothFailed.ttsWarning || '', /Gemini billing disabled/);
+});
+
+test('spoken campaign history shortcuts preserve explicit edit and restore commands', async () => {
+  for (const request of [
+    'Previous campaign kaamikka sonnen.',
+    'previous campaign',
+    'Show me the previous campaigns',
+    'முந்தைய campaign காட்டுங்க',
+    'Tell me about previous campaign',
+    'What is my previous campaign?',
+    'Show me the list of previous campaigns',
+    'previous campaign list',
+    'previous campaign pathi sollunga',
+    'பிரிவியஸ் கேம்பெயின்',
+    'முந்தைய கேம்பெயின் பத்தி சொல்லுங்க',
+    'பழைய கேம்பெயின் லிஸ்ட் காட்டுங்க',
+  ]) {
+    assert.equal(isCampaignHistoryRequest(request), true, request);
+  }
+  for (const request of [
+    'delete previous campaign',
+    'previous campaign delete pannunga',
+    'restore previous campaign',
+    'edit previous campaign footer',
+    'create a campaign like previous campaign',
+    'remind all staff about the previous campaign',
+  ]) {
+    assert.equal(isCampaignHistoryRequest(request), false, request);
+  }
+
+  for (const request of ['Tell me about previous campaign', 'Show me the list of previous campaigns', 'பிரிவியஸ் கேம்பெயின்']) {
+    const res = await draftOrReviseCampaignWithAi({
+      currentDraft: {
+        prefix: 'Om Sakthi',
+        title: 'Staff Notice',
+        heading: 'Staff Notice',
+        body: 'All staff are requested to assemble.',
+        footer: 'Adhiparasakthi Hospitals',
+      },
+      hasExistingDraft: true,
+      awaitingConfirmation: true,
+      userMessage: request,
+    });
+    assert.equal(res.action, 'show_versions', request);
+  }
+});
+
+test('buildMatchedSpokenReply replies in English for English speech and Tamil+English mixed for Tamil speech', async () => {
+  const enReply = await buildMatchedSpokenReply({
+    assistantMessage: 'Would you like to edit this message or proceed?',
+    action: 'draft',
+    spokenLanguage: 'en',
+    awaitingConfirmation: true,
+  });
+  assert.equal(enReply, 'Would you like to edit this message or proceed?');
+  assert.doesNotMatch(enReply, /[\u0B80-\u0BFF]/);
+
+  const enShowVersions = await buildMatchedSpokenReply({
+    assistantMessage: 'Here are all saved versions.',
+    action: 'show_versions',
+    spokenLanguage: 'en',
+    hasVersionCards: true,
+  });
+  assert.match(enShowVersions, /previous template versions/i);
+  assert.doesNotMatch(enShowVersions, /[\u0B80-\u0BFF]/);
+
+  const taShowVersions = await buildMatchedSpokenReply({
+    assistantMessage: 'Here are all saved versions.',
+    action: 'show_versions',
+    spokenLanguage: 'ta',
+    hasVersionCards: true,
+  });
+  assert.match(taShowVersions, /[\u0B80-\u0BFF]/);
+  assert.match(taShowVersions, /Previous template versions/i);
+
+  const taAdvance = await buildMatchedSpokenReply({
+    assistantMessage: 'Proceeding.',
+    action: 'advance_to_recipients',
+    spokenLanguage: 'ta',
+  });
+  assert.match(taAdvance, /[\u0B80-\u0BFF]/);
+});
+
+test('recipient assistant resolvers handle departments, ordinals, duplicate disambiguation, fuzzy names, and schedules', () => {
+  const depts = ['IT', 'ENT', 'Nursing', 'General Medicine', 'House Keeping'];
+  assert.equal(resolveDepartmentName('IT department', depts), 'IT');
+  assert.equal(resolveDepartmentName('ent', depts), 'ENT');
+  assert.equal(resolveDepartmentName('housekeeping', depts), 'House Keeping');
+  assert.equal(resolveDepartmentName('gm', depts), 'General Medicine');
+
+  assert.deepEqual(parseOrdinalSelection('choose the first 3 members and 6th member', 10), [1, 2, 3, 6]);
+  assert.deepEqual(parseOrdinalSelection('last 2', 7), [6, 7]);
+
+  const candidates = [
+    {
+      employeeId: 'EMP60473',
+      selectionNumber: 10,
+      name: 'Shreya S',
+      department: 'IT',
+      designation: 'Developer',
+      whatsappNumber: '9551234567',
+      normalizedPhone: '+919551234567',
+      maskedNumber: '955****567',
+    },
+    {
+      employeeId: 'EMP60488',
+      selectionNumber: 11,
+      name: 'Shreya R',
+      department: 'IT',
+      designation: 'Analyst',
+      whatsappNumber: '9840011223',
+      normalizedPhone: '+919840011223',
+      maskedNumber: '984****223',
+    },
+    {
+      employeeId: 'EMP60501',
+      selectionNumber: 12,
+      name: 'Nandha Kumar',
+      department: 'IT',
+      designation: 'SysAdmin',
+      whatsappNumber: '9887766554',
+      normalizedPhone: '+919887766554',
+      maskedNumber: '988****554',
+    },
+  ];
+
+  assert.equal(matchEmployeesByIdentifier(candidates, 'Shreya').length, 2);
+  assert.equal(matchEmployeesByIdentifier(candidates, 'she has phone number start from 955')[0]?.employeeId, 'EMP60473');
+  assert.equal(matchEmployeesByIdentifier(candidates, 'she has initial S')[0]?.employeeId, 'EMP60473');
+  assert.equal(matchEmployeesByIdentifier(candidates, 'employee number 60488')[0]?.employeeId, 'EMP60488');
+  assert.equal(matchEmployeesByIdentifier(candidates, 'nadtha kumar')[0]?.employeeId, 'EMP60501');
+
+  const realLikeCandidates = [
+    ...candidates,
+    {
+      employeeId: '60262',
+      selectionNumber: 420,
+      name: 'Mr Manivel Rasankam',
+      department: 'Information Technology',
+      designation: 'L1 Support Engineer',
+      whatsappNumber: '+918072758256',
+      normalizedPhone: '+918072758256',
+      maskedNumber: '+91 ••••• 8256',
+    },
+    {
+      employeeId: '60488_REAL',
+      selectionNumber: 402,
+      name: 'Mr Sethumathavan K P',
+      department: 'Human Resources',
+      designation: 'Junior Assistant',
+      whatsappNumber: '+918300836939',
+      normalizedPhone: '+918300836939',
+      maskedNumber: '+91 ••••• 6939',
+    },
+    {
+      employeeId: '60511',
+      selectionNumber: 925,
+      name: 'Ms Oviyadharshini R',
+      department: 'Operation',
+      designation: 'Guest Relation Executive',
+      whatsappNumber: '+918925497326',
+      normalizedPhone: '+918925497326',
+      maskedNumber: '+91 ••••• 7326',
+    },
+  ];
+  assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Manivel Rasakkan Rasakkanam')[0]?.employeeId, '60262');
+  assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Sethu Madhavan')[0]?.employeeId, '60488_REAL');
+  assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Oviya Darshini')[0]?.employeeId, '60511');
+  assert.deepEqual(splitMemberQueries(['Sethu Madhavan from HR department.']), ['Sethu Madhavan']);
+
+  assert.deepEqual(splitMemberQueries(['only Priya and Rajesh from that list']), ['Priya', 'Rajesh']);
+  assert.deepEqual(splitMemberQueries(['Priya, Rajesh, and Karthik']), ['Priya', 'Rajesh', 'Karthik']);
+  assert.deepEqual(splitMemberQueries(['these 2 members Priya and Rajesh']), ['Priya', 'Rajesh']);
+  assert.deepEqual(splitMemberQueries(['Nandha Kumar']), ['Nandha Kumar']);
+
+  const originalNow = Settings.now;
+  const fixedNow = new Date('2026-12-05T06:00:00Z');
+  Settings.now = () => fixedNow.getTime();
+  try {
+    const sched = resolveScheduleDateTimeText('tomorrow at 10:30 AM', fixedNow);
+    assert.equal(sched.valid, true);
+    assert.equal(sched.date, '2026-12-06');
+    assert.equal(sched.time, '10:30');
+
+    const dateOnly = resolveScheduleDateTimeText('tomorrow', fixedNow);
+    assert.equal(dateOnly.valid, false);
+    assert.equal(dateOnly.missing, 'time');
+  } finally {
+    Settings.now = originalNow;
+  }
 });

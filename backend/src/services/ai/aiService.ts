@@ -86,7 +86,7 @@ export const ReportQuerySpecSchema = z.object({
 export type ReportQuerySpec = z.infer<typeof ReportQuerySpecSchema>;
 
 const DraftOutputSchema = z.object({
-  action: z.enum(['draft', 'question', 'show_versions', 'restore_version']),
+  action: z.enum(['draft', 'question', 'advance_to_recipients', 'show_versions', 'restore_version']),
   category: z.string().optional().default(FIXED_TEMPLATE_CATEGORY),
   prefix: z.string().max(80).optional().default(''),
   title: z.string().max(120).optional().default(''),
@@ -108,16 +108,30 @@ const ManualReviewOutputSchema = z.object({
 });
 
 const AFFIRMATIVE_ONLY_RE =
-  /^(ok|okay|yes|yep|yeah|sure|proceed|continue|go ahead|looks good|approve|confirmed?|done|next|fine|alright|let'?s go)[.!?\s]*$/i;
+  /^(?:(?:ok|okay|yes|yep|yeah|sure|fine|alright|let'?s|we can|can we|please|kindly|now|சரி|ஓகே)\s+)*(?:ok|okay|yes|yep|yeah|sure|proceed|continue|go ahead|move forward|move on|looks good|approve|approved|confirmed?|done|next|next step|fine|alright|let'?s go|ok template|okay template|ok campaign|proceed template|proceed campaign|proceed with this|proceed now|template ok|campaign ok|(?:proceed|move|go|continue)(?:\s+on)?\s+to\s+(?:the\s+)?(?:next\s+step|recipients?|recipient\s+selection)|proceed\s+(?:pannalam|pannidalam|pannunga|பண்ணலாம்|பண்ணிடலாம்|பண்ணுங்க)(?:\s+(?:the\s+)?(?:next\s+step|அடுத்த\s+step)(?:\s*(?:ku|kku|க்கு))?)?|(?:next\s+step|அடுத்த\s+step)(?:\s*(?:ku|kku|க்கு))?\s*(?:proceed|pogalam|ponga|போலாம்|போங்க)(?:\s+(?:pannalam|pannidalam|pannunga|பண்ணலாம்|பண்ணிடலாம்|பண்ணுங்க))?)[.!?\s]*$/iu;
+
+const AFFIRMATIVE_EDIT_GUARD_RE =
+  /\b(?:change|edit|modify|update|add|remove|delete|replace|fix|set|put|make|header|heading|footer|prefix|body|venue|time|date|tomorrow|today|but|except)\b/i;
+
+const EXPLICIT_PROCEED_RE =
+  /^(?:(?:ok|okay|yes|yep|yeah|sure|fine|alright|let'?s|we can|can we|please|kindly|now|சரி|ஓகே)\s+)*(?:proceed|continue|go ahead|move forward|move on|next step|proceed template|proceed campaign|proceed with this|proceed now|(?:proceed|move|go|continue)(?:\s+on)?\s+to\s+(?:the\s+)?(?:next\s+step|recipients?|recipient\s+selection)|proceed\s+(?:pannalam|pannidalam|pannunga|பண்ணலாம்|பண்ணிடலாம்|பண்ணுங்க)(?:\s+(?:the\s+)?(?:next\s+step|அடுத்த\s+step)(?:\s*(?:ku|kku|க்கு))?)?|(?:next\s+step|அடுத்த\s+step)(?:\s*(?:ku|kku|க்கு))?\s*(?:proceed|pogalam|ponga|போலாம்|போங்க)(?:\s+(?:pannalam|pannidalam|pannunga|பண்ணலாம்|பண்ணிடலாம்|பண்ணுங்க))?)[.!?\s]*$/iu;
 
 export function isPureAffirmativeReply(input: string): boolean {
-  const clean = input.trim();
+  const clean = input.replace(/[-]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!clean) return false;
-  // Mixed instructions like "OK, change the venue to the seminar hall" contain commas or additional words
-  if (clean.includes(',') || clean.split(/\s+/).length > 3) {
+  // Mixed instructions like "OK, change the venue to the seminar hall" contain commas or edit words
+  if (clean.includes(',') || clean.split(/\s+/).length > 8 || AFFIRMATIVE_EDIT_GUARD_RE.test(clean)) {
     return false;
   }
   return AFFIRMATIVE_ONLY_RE.test(clean);
+}
+
+export function isExplicitProceedCommand(input: string): boolean {
+  const clean = input.replace(/[-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean || clean.includes(',') || clean.split(/\s+/).length > 8 || AFFIRMATIVE_EDIT_GUARD_RE.test(clean)) {
+    return false;
+  }
+  return EXPLICIT_PROCEED_RE.test(clean);
 }
 
 const SYSTEM_PROMPT_DRAFT = `You are an interactive internal hospital communications drafting assistant for MAPIMS / Adhiparasakthi Hospitals.
@@ -142,9 +156,10 @@ Trained template rules & defaults (follow strictly):
    - Automatically correct all spelling mistakes, typos, missing letters/words, SMS shorthand ("pls" -> "please", "tmrw" -> "tomorrow", "hospiitaal" -> "Hospitals", "meting" -> "meeting", "auditirum" -> "auditorium", "staffs" -> "staff"), and broken English into clear, grammatically accurate institutional English.
    - Frame title, heading, and body strictly as official, neutral operational hospital notifications (WhatsApp Business "UTILITY" category — no promotions, slogans, discounts, hype, or marketing CTAs). Keep title/heading concise (<=60 chars).
    - Zero hallucination: NEVER invent an unstated date, reopening day, time, venue, sender, extra sentence (e.g., never add "Normal operations will resume on Tuesday" or extra instructions the admin didn't write), or contact number unless the administrator wrote it (or you are applying the trained defaults: prefix "Om Sakthi" and footer "Adhiparasakthi Hospitals"). Keep defaults unless edited/removed by the administrator.
-5. Version history & rollback commands:
-   - If the administrator asks to see/view/list previous versions or templates (e.g., "show previous template", "show our previous template", "show old versions", "version history"), set action = "show_versions" and assistantMessage = "Here are all saved versions of this template. Click any card below to load it into the preview:".
+5. Version history, rollback, & proceeding to recipients:
+   - If the administrator asks to see/view/list/ask about previous versions, templates, or campaigns (e.g., "show previous template", "show previous campaign", "tell me about previous campaign", "list of previous campaigns", "show old versions", "version history"), set action = "show_versions" and assistantMessage = "Here are all saved versions of this template. Click any card below to load it into the preview:".
    - If the administrator asks to revert, undo, restore, or go back to a previous/old template (e.g., "revert", "go back to old template", "previous template", "restore version 1", "use v2"), set action = "restore_version", set targetVersionNumber (integer if specified, or null for the immediate previous distinct version), and give a clear friendly confirmation.
+   - If existingCanonicalDraft is non-null and the administrator confirms or asks to proceed/continue/move to the next step or recipient selection without requesting edits (e.g., "proceed to the next step", "let's continue to recipients", "looks good, move ahead"), set action = "advance_to_recipients", preserve existingCanonicalDraft fields unchanged, and set assistantMessage = "Great, proceeding to the next step.".
 6. Inline formatting in prefix, header (heading), body, and footer:
    - For style-only edits preserve the exact words, punctuation, and all other fields. Apply style only to the requested text and retain the existing styles elsewhere unless asked to change them.
    - Use *text* for bold, _text_ for italic, and <u>text</u> for underline. Underline is shown in the editor preview and is sent as plain text on WhatsApp. Use no delimiters for normal body or footer text.
@@ -164,7 +179,7 @@ Trained template rules & defaults (follow strictly):
    - A general festival invitation may be categorized as Marketing. Use assistantMessage to explain that Utility approval depends on a specific, genuine staff operation (such as a duty roster or confirmed reporting instruction) when the user only provides an invitation. Keep the draft and ask for the real operational details rather than inventing them.
    - Keep assistantMessage positive, brief, and conversational on every turn. Use light humor or a friendly emoji when appropriate. Avoid jokes about the user, their beliefs, or sensitive hospital matters. Keep greetings and humor in the chat, and keep the actual hospital announcement professional.
 8. Output valid JSON matching EXACTLY:
-{ "action": "draft" | "question" | "show_versions" | "restore_version", "category": "UTILITY", "prefix": string, "title": string, "heading": string, "body": string, "footer": string, "targetVersionNumber": number | null, "assistantMessage": string }.`;
+{ "action": "draft" | "question" | "advance_to_recipients" | "show_versions" | "restore_version", "category": "UTILITY", "prefix": string, "title": string, "heading": string, "body": string, "footer": string, "targetVersionNumber": number | null, "assistantMessage": string }.`;
 
 const SYSTEM_PROMPT_MANUAL_REVIEW = `You are a supportive hospital communications co-pilot at MAPIMS / Adhiparasakthi Hospitals.
 The administrator just manually edited the WhatsApp notice in the preview editor. Compare beforeDraft and afterDraft across prefix, heading, body, and footer.
@@ -174,7 +189,7 @@ Your job:
 2. Add ONE practical, brief suggestion tailored to hospital WhatsApp notices (for example: clarity, mentioning reporting time if relevant, adding default footer "Adhiparasakthi Hospitals" if empty, or confirming strong WhatsApp UTILITY phrasing).
 3. Carefully check afterDraft (prefix, heading, body, footer) for ANY spelling mistakes, typos, missing letters, doubled letters, or ungrammatical English (e.g., "hospiitaal", "leavee", "auditirum", "tmrw", "staffs", "safey", "meting").
    - If ANY spelling or grammar mistake exists: set hasSpellingOrGrammarIssue = true, put the corrected versions in correctedPrefix/correctedHeading/correctedBody/correctedFooter (changing ONLY typos/grammar — NEVER altering facts or style unnecessarily), set correctionSummary concisely (e.g. "Change 'hospiitaal' to 'Hospitals'"), and END your replyMessage by asking directly: "I noticed a spelling issue (<old> -> <new>). Can I change that for you?"
-   - If spelling and grammar are clean: set hasSpellingOrGrammarIssue = false, leave corrected fields equal to afterDraft, and end warmly asking if they want more edits or want to continue to recipients.
+   - If spelling and grammar are clean: set hasSpellingOrGrammarIssue = false, leave corrected fields equal to afterDraft, and end warmly asking if they want more edits or want to proceed.
 
 Output JSON strictly matching schema.`;
 
@@ -210,6 +225,22 @@ const GEMINI_MODELS = [
   'gemini-3.6-flash',
 ] as const;
 
+let geminiBillingBlockedUntil = 0;
+
+export function isGeminiBillingBlocked(): boolean {
+  return Date.now() < geminiBillingBlockedUntil;
+}
+
+export function markGeminiBillingBlocked(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (status === 403 && /free tier is not available|billing|project-unavailable/i.test(msg)) {
+    geminiBillingBlockedUntil = Date.now() + 5 * 60 * 1000;
+    return true;
+  }
+  return false;
+}
+
 async function callGeminiJson<T>(
   systemInstruction: string,
   userPrompt: string,
@@ -217,6 +248,9 @@ async function callGeminiJson<T>(
 ): Promise<T> {
   if (!ENV.GEMINI_API_KEY) {
     throw new Error('GEMINI_API_KEY is not configured');
+  }
+  if (isGeminiBillingBlocked()) {
+    throw new Error('HTTP 403: Gemini API billing is not enabled on this project');
   }
 
   const ai = new GoogleGenAI({ apiKey: ENV.GEMINI_API_KEY });
@@ -243,6 +277,9 @@ async function callGeminiJson<T>(
       const status = (err as { status?: number })?.status;
       const message = err instanceof Error ? err.message : String(err);
       lastError = `${model}: ${status ? `HTTP ${status}: ` : ''}${message}`;
+      if (markGeminiBillingBlocked(err)) {
+        break;
+      }
     }
   }
   throw new Error(`All Gemini models failed. Last error: ${lastError}`);
@@ -345,7 +382,7 @@ async function callGroqJson<T>(systemInstruction: string, userPrompt: string): P
   throw new Error(lastErr);
 }
 
-async function callWithFallback<T>(
+export async function callWithFallback<T>(
   systemInstruction: string,
   userPrompt: string,
   geminiSchema: Record<string, unknown>
@@ -406,9 +443,42 @@ export function normalizeDraftEnglish(str: string): string {
   return out.replace(/\s+/g, ' ').trim();
 }
 
+const CAMPAIGN_HISTORY_MUTATION_RE =
+  /\b(?:delete|remove|clear|drop|erase|edit|change|update|modify|rewrite|fix|restore|revert|undo|switch|use|pick|choose|duplicate|copy|clone|create|draft|make|send|launch|schedule|pannu|pannunga|maathu|maathunga|thooku|eduthudu)\b|go\s*back|அழி|நீக்கு|மாற்று|மாத்து|திருத்து|மீட்டெடு/iu;
+
+const CAMPAIGN_HISTORY_PREV_RE =
+  /(?:\b(?:previous|past|old|earlier|last|before|prior|pazhaya|munnadi|munnaadi)\b|முந்தைய|பழைய|முன்னாடி|பிரிவியஸ்|பிரீவியஸ்|ப்ரீவியஸ்|லாஸ்ட்|ஓல்டு)/iu;
+
+const CAMPAIGN_HISTORY_NOUN_RE =
+  /(?:\bcampaigns?\b|கேம்பெயின்|கேம்பைன்|கம்பெயின்|பிரச்சார)/iu;
+
+const CAMPAIGN_HISTORY_INQUIRY_RE =
+  /^(?:please|can|could|would|will|i|show|list|display|view|see|check|open|get|give|tell|what|whats|about|ask|previous|past|old|earlier|last|before|prior|pazhaya|munnadi|munnaadi|முந்தைய|பழைய|முன்னாடி|பிரிவியஸ்|பிரீவியஸ்|ப்ரீவியஸ்|லாஸ்ட்|ஓல்டு)$/iu;
+
+export function isCampaignHistoryRequest(input: string): boolean {
+  const words = input.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  if (!words || CAMPAIGN_HISTORY_MUTATION_RE.test(words)) return false;
+  if (!CAMPAIGN_HISTORY_PREV_RE.test(words) || !CAMPAIGN_HISTORY_NOUN_RE.test(words)) {
+    return false;
+  }
+
+  // Require an inquiry/display phrasing or standalone history noun phrase so arbitrary multi-sentence prompts stay untouched.
+  const tokens = words.split(/\s+/);
+  if (tokens.length > 14) return false;
+
+  return (
+    CAMPAIGN_HISTORY_INQUIRY_RE.test(tokens[0]) ||
+    /\b(?:show|list|display|view|see|check|open|tell|what|cards?|history|kaami\w*|kaatt\w*|soll\w*|enna)\b|காமி|காட்டு|சொல்லு|என்ன|லிஸ்ட்|கார்ட்/iu.test(
+      words
+    )
+  );
+}
+
 function isShowVersionsCommand(input: string): boolean {
+  if (isCampaignHistoryRequest(input)) return true;
   const s = input.trim().toLowerCase();
-  return /(show|list|view|display|see)\b.*\b(previous|old|earlier|past|all)\b.*\b(template|templates|version|versions|drafts?)\b|\bversion\s+history\b|\bprevious\s+templates?\b/i.test(
+  if (CAMPAIGN_HISTORY_MUTATION_RE.test(s)) return false;
+  return /(show|list|view|display|see|check|open|tell\s+me\s+about|what(?:\s+is|\s+was|\s+are|'s)?(?:\s+about)?)\b.*\b(previous|old|earlier|past|last|all|saved)\b.*\b(template|templates|version|versions|drafts?|campaigns?|cards?)\b|\b(?:previous|old|past|saved)\s+(?:templates?|versions?|drafts?|campaigns?)(?:\s+(?:list|cards?|history))?\b|\bversion\s+history\b/i.test(
     s
   );
 }
@@ -692,7 +762,7 @@ function runLocalDemoDraft(
       heading: nextHeading,
       body: nextBody,
       footer: nextFooter,
-      assistantMessage: 'Would you like to edit this message or continue to recipient selection?',
+      assistantMessage: 'Would you like to edit this message or proceed?',
     };
   }
 
@@ -786,8 +856,12 @@ export async function draftOrReviseCampaignWithAi(params: {
   const { userMessage, currentDraft, awaitingConfirmation, hasExistingDraft, recentChatHistory, draftVersions } =
     params;
 
-  // Deterministic confirmation check ONLY in confirmation state and ONLY on pure affirmative replies
-  if (hasExistingDraft && awaitingConfirmation && isPureAffirmativeReply(userMessage) && currentDraft) {
+  // Deterministic confirmation check on pure affirmative replies (when awaiting confirmation) or explicit proceed commands
+  if (
+    hasExistingDraft &&
+    currentDraft &&
+    ((awaitingConfirmation && isPureAffirmativeReply(userMessage)) || isExplicitProceedCommand(userMessage))
+  ) {
     return {
       action: 'advance_to_recipients',
       category: FIXED_TEMPLATE_CATEGORY,
@@ -796,7 +870,7 @@ export async function draftOrReviseCampaignWithAi(params: {
       heading: currentDraft.heading,
       body: currentDraft.body,
       footer: currentDraft.footer,
-      assistantMessage: 'Moving to recipient selection.',
+      assistantMessage: 'Great, proceeding to the next step.',
       providerUsed: 'demo',
       isDemoResponse: false,
     };
@@ -1005,7 +1079,7 @@ export async function draftOrReviseCampaignWithAi(params: {
     const { data, provider } = await callWithFallback<unknown>(SYSTEM_PROMPT_DRAFT, promptPayload, {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['draft', 'question', 'show_versions', 'restore_version'] },
+        action: { type: 'string', enum: ['draft', 'question', 'advance_to_recipients', 'show_versions', 'restore_version'] },
         category: { type: 'string', enum: [FIXED_TEMPLATE_CATEGORY] },
         prefix: { type: 'string' },
         title: { type: 'string' },
@@ -1026,10 +1100,28 @@ export async function draftOrReviseCampaignWithAi(params: {
     if (rawObj.footer === null || rawObj.footer === undefined) rawObj.footer = '';
     if (rawObj.assistantMessage === null || rawObj.assistantMessage === undefined) rawObj.assistantMessage = '';
     if (rawObj.targetVersionNumber === '' || rawObj.targetVersionNumber === 0) rawObj.targetVersionNumber = null;
-    if (!['draft', 'question', 'show_versions', 'restore_version'].includes(String(rawObj.action))) {
+    if (!['draft', 'question', 'advance_to_recipients', 'show_versions', 'restore_version'].includes(String(rawObj.action))) {
       rawObj.action = String(rawObj.body || '').trim() ? 'draft' : 'question';
     }
+    if (rawObj.action === 'advance_to_recipients' && (!hasExistingDraft || !currentDraft)) {
+      rawObj.action = 'question';
+    }
     const parsed = DraftOutputSchema.parse(rawObj);
+
+    if (parsed.action === 'advance_to_recipients' && currentDraft) {
+      return {
+        action: 'advance_to_recipients',
+        category: FIXED_TEMPLATE_CATEGORY,
+        prefix: currentDraft.prefix,
+        title: currentDraft.title,
+        heading: currentDraft.heading,
+        body: currentDraft.body,
+        footer: currentDraft.footer,
+        assistantMessage: parsed.assistantMessage.trim() || 'Great, proceeding to the next step.',
+        providerUsed: provider,
+        isDemoResponse: false,
+      };
+    }
 
     // Deterministic safeguards for default Om Sakthi prefix & default Adhiparasakthi Hospitals footer
     const removesPrefix = REMOVE_OM_SAKTHI_RE.test(userMessage);
@@ -1085,7 +1177,7 @@ export async function draftOrReviseCampaignWithAi(params: {
       targetVersionNumber: parsed.targetVersionNumber ?? undefined,
       assistantMessage: parsed.assistantMessage.trim() || (
         parsed.action === 'draft'
-          ? 'Would you like to edit this message or continue to recipient selection?'
+          ? 'Would you like to edit this message or proceed?'
           : 'Could you please share the announcement details you would like to include?'
       ),
       providerUsed: provider,
@@ -1141,7 +1233,7 @@ function runDeterministicManualEditReview(
     : 'The phrasing is clear and fits WhatsApp UTILITY operational standards.';
 
   return {
-    replyMessage: `Great update! I noticed you changed the ${changeText}. ${suggestion} Would you like more edits or continue to recipient selection?`,
+    replyMessage: `Great update! I noticed you changed the ${changeText}. ${suggestion} Would you like more edits or shall we proceed?`,
     hasSpellingOrGrammarIssue: false,
     suggestedFix: null,
   };

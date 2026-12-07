@@ -8,6 +8,7 @@ import { CampaignsPage } from './pages/CampaignsPage';
 import { CampaignWorkspacePage } from './pages/CampaignWorkspacePage';
 import { EmployeeDirectoryPage } from './pages/EmployeeDirectoryPage';
 import { ReportsPage } from './pages/ReportsPage';
+import { LiveMonitorPage } from './pages/LiveMonitorPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
@@ -44,6 +45,7 @@ export function App() {
             <Route path="campaigns" element={<CampaignsPage />} />
             <Route path="campaigns/new" element={<CampaignWorkspacePage />} />
             <Route path="campaigns/draft/:draftId" element={<CampaignWorkspacePage />} />
+            <Route path="live" element={<LiveMonitorPage />} />
             <Route path="employees" element={<EmployeeDirectoryPage />} />
             <Route path="reports" element={<ReportsPage />} />
             <Route path="settings" element={<SettingsPage />} />

@@ -1,3 +1,4 @@
+import { DateTime } from 'luxon';
 import { CAMPAIGN_RULES } from '../../config/rules.js';
 import { CampaignRunModel } from '../../models/CampaignRun.js';
 import { RunRecipientModel } from '../../models/RunRecipient.js';
@@ -6,6 +7,7 @@ import {
   buildActivityBuckets,
   formatBucketKey,
   formatIstDisplay,
+  getAppTimezone,
   resolveDateRange,
   ResolvedDateRange,
 } from '../../utils/timezone.js';
@@ -55,9 +57,11 @@ export interface LiveMonitorRunRow {
   providerTemplateStatus: string;
   actionableError?: string;
   providerDiagnostics?: string;
+  requestedSendAt: string;
   requestedSendAtIst: string;
   actualStartedAtIst: string;
   completedAtIst: string;
+  confirmedAtIst: string;
   departments: string[];
   excludedCount: number;
   metrics: {
@@ -69,6 +73,112 @@ export interface LiveMonitorRunRow {
     replyCount: number;
   };
   failureReasons: RunFailureReasonSummary[];
+}
+
+function buildFailureMapByRun(
+  failedRecipients: Array<{ runId: string; lastError?: string; failureCategory?: string }>
+): Map<string, RunFailureReasonSummary[]> {
+  const map = new Map<string, RunFailureReasonSummary[]>();
+  for (const fr of failedRecipients) {
+    const cleanReason =
+      String(fr.lastError || '')
+        .replace(/\bWATI\b/gi, 'WhatsApp gateway')
+        .trim() || 'WhatsApp delivery failed';
+    const cat = String(fr.failureCategory || 'gateway_error');
+    const arr = map.get(fr.runId) || [];
+    const existing = arr.find((x) => x.reason === cleanReason && x.category === cat);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      arr.push({ reason: cleanReason, category: cat, count: 1 });
+    }
+    map.set(fr.runId, arr);
+  }
+  return map;
+}
+
+/**
+ * Returns live, queued/pending, scheduled, and today-completed runs in Asia/Kolkata.
+ * Completed runs from previous calendar days automatically roll off Live Monitor into Reports.
+ */
+export async function getLiveMonitorRuns(now: Date = new Date()): Promise<{
+  timezone: string;
+  localDate: string;
+  runs: LiveMonitorRunRow[];
+}> {
+  const tz = getAppTimezone();
+  const localNow = DateTime.fromJSDate(now, { zone: tz });
+  const todayStartUtc = localNow.startOf('day').toJSDate();
+
+  const candidates = await CampaignRunModel.find({
+    $or: [
+      { status: { $in: ['Queued', 'Scheduled', 'Sending', 'Needs attention'] } },
+      {
+        status: { $in: ['Completed', 'Partially failed'] },
+        $or: [
+          { completedAt: { $gte: todayStartUtc } },
+          { completedAt: null, actualStartedAt: { $gte: todayStartUtc } },
+          { completedAt: { $exists: false }, actualStartedAt: { $gte: todayStartUtc } },
+          { completedAt: null, actualStartedAt: null, confirmedAt: { $gte: todayStartUtc } },
+        ],
+      },
+    ],
+  })
+    .sort({ confirmedAt: -1 })
+    .limit(50)
+    .lean();
+
+  const runIds = candidates.map((r) => r.runId);
+  const failedRecipients =
+    runIds.length > 0
+      ? await RunRecipientModel.find({ runId: { $in: runIds }, status: 'failed' })
+          .select('runId lastError failureCategory')
+          .lean()
+      : [];
+
+  const failureMap = buildFailureMapByRun(failedRecipients);
+
+  const runs: LiveMonitorRunRow[] = candidates.map((run) => {
+    const stats = run.audienceStats;
+    const excludedCount =
+      (stats?.excludedOptOutCount || 0) +
+      (stats?.excludedInactiveCount || 0) +
+      (stats?.excludedInvalidPhoneCount || 0) +
+      (stats?.duplicatePhoneCollapsedCount || 0);
+    return {
+      runId: run.runId,
+      campaignId: run.campaignId,
+      title: run.title,
+      status: run.status,
+      holdReason: run.holdReason,
+      providerTemplateName: run.providerTemplateName,
+      providerTemplateStatus: run.providerTemplateStatus,
+      actionableError: run.actionableError,
+      providerDiagnostics: run.providerDiagnostics,
+      requestedSendAt: run.requestedSendAt ? new Date(run.requestedSendAt).toISOString() : '',
+      requestedSendAtIst: formatIstDisplay(run.requestedSendAt, tz),
+      actualStartedAtIst: formatIstDisplay(run.actualStartedAt, tz),
+      completedAtIst: formatIstDisplay(run.completedAt, tz),
+      confirmedAtIst: formatIstDisplay(run.confirmedAt, tz),
+      departments: (run.departmentSnapshot || []).map((d) => d.department),
+      excludedCount,
+      metrics: {
+        totalDestinations: run.metrics?.totalDestinations || 0,
+        sentCount: run.metrics?.sentCount || 0,
+        deliveredCount: run.metrics?.deliveredCount || 0,
+        readCount: run.metrics?.readCount || 0,
+        failedCount: run.metrics?.failedCount || 0,
+        replyCount: run.metrics?.replyCount || 0,
+      },
+      failureReasons: failureMap.get(run.runId) || [],
+    };
+  });
+
+  return {
+    timezone: tz,
+    localDate: localNow.toISODate() || '',
+    runs,
+  };
 }
 
 export async function getDashboardAndReportAnalytics(filters: DashboardReportFilters) {
@@ -302,22 +412,7 @@ export async function getDashboardAndReportAnalytics(filters: DashboardReportFil
           .lean()
       : [];
 
-  const failureMapByRun = new Map<string, RunFailureReasonSummary[]>();
-  for (const fr of failedRecipientsForMonitor) {
-    const cleanReason =
-      String(fr.lastError || '')
-        .replace(/\bWATI\b/gi, 'WhatsApp gateway')
-        .trim() || 'WhatsApp delivery failed';
-    const cat = String(fr.failureCategory || 'gateway_error');
-    const arr = failureMapByRun.get(fr.runId) || [];
-    const existing = arr.find((x) => x.reason === cleanReason && x.category === cat);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      arr.push({ reason: cleanReason, category: cat, count: 1 });
-    }
-    failureMapByRun.set(fr.runId, arr);
-  }
+  const failureMapByRun = buildFailureMapByRun(failedRecipientsForMonitor);
 
   const runsTable = allRelevantRuns.map((run) => {
     const ev = runEventMetricsMap.get(run.runId) || { sent: 0, delivered: 0, read: 0, failed: 0, replies: 0 };
@@ -359,9 +454,11 @@ export async function getDashboardAndReportAnalytics(filters: DashboardReportFil
       providerTemplateStatus: run.providerTemplateStatus,
       actionableError: run.actionableError,
       providerDiagnostics: run.providerDiagnostics,
+      requestedSendAt: run.requestedSendAt ? new Date(run.requestedSendAt).toISOString() : '',
       requestedSendAtIst: formatIstDisplay(run.requestedSendAt, dateRange.timezone),
       actualStartedAtIst: formatIstDisplay(run.actualStartedAt, dateRange.timezone),
       completedAtIst: formatIstDisplay(run.completedAt, dateRange.timezone),
+      confirmedAtIst: formatIstDisplay(run.confirmedAt, dateRange.timezone),
       departments: (run.departmentSnapshot || []).map((d) => d.department),
       excludedCount,
       metrics: {

@@ -7,6 +7,7 @@ import {
   LogOut,
   Megaphone,
   Menu,
+  Radio,
   Settings,
   Users,
   X,
@@ -16,6 +17,7 @@ import { useAuth } from '../context/AuthContext';
 const NAV_ITEMS = [
   { label: 'Dashboard', to: '/dashboard', icon: LayoutDashboard },
   { label: 'Campaigns', to: '/campaigns', icon: Megaphone },
+  { label: 'Live Monitor', to: '/live', icon: Radio },
   { label: 'Employee Directory', to: '/employees', icon: Users },
   { label: 'Reports', to: '/reports', icon: BarChart3 },
   { label: 'Settings', to: '/settings', icon: Settings },
@@ -40,14 +42,14 @@ export function BrandMark({ variant = 'surface' }: { variant?: 'surface' | 'side
             onDark ? 'text-white' : 'text-[#0F2321]'
           }`}
         >
-          MAPIMS
+          APH Connect
         </div>
         <div
           className={`text-[11px] leading-tight truncate ${
             onDark ? 'text-teal-100/80' : 'text-[#445C59]'
           }`}
         >
-          WhatsApp Campaigns
+          Every Employee. Connected.
         </div>
       </div>
     </div>

@@ -23,9 +23,22 @@ import {
   isPureAffirmativeReply,
 } from '../services/ai/aiService.js';
 import { applyMessageFormatting } from '../services/ai/messageFormatting.js';
+import {
+  processRecipientAssistantCommand,
+  translateTamilToEnglishRecipientCommand,
+} from '../services/ai/recipientAssistantService.js';
 import { compileMessageText, WatiAdapter } from '../services/wati/watiAdapter.js';
-import { getDashboardAndReportAnalytics } from '../services/reporting/reportingService.js';
+import { getDashboardAndReportAnalytics, getLiveMonitorRuns } from '../services/reporting/reportingService.js';
 import { answerReportQuestion } from '../services/reporting/reportQaService.js';
+import {
+  buildMatchedSpokenReply,
+  detectSpokenLanguage,
+  resolveVoiceProfile,
+  synthesizeVoiceReply,
+  transcribeVoiceCommand,
+  VoiceLanguageMode,
+  VoiceTtsProviderChoice,
+} from '../services/voice/voiceService.js';
 import { formatIstDisplay, parseLocalDateTimeToUtc } from '../utils/timezone.js';
 
 const router = Router();
@@ -833,11 +846,13 @@ router.post('/drafts', authenticate, async (req: AuthRequest, res: Response) => 
       updatedBy: userInfo,
     });
 
-    try {
-      await syncOrSubmitDraftTemplate(draft);
-      await draft.save();
-    } catch {
-      // Non-fatal on draft open; live polling or confirm will report explicit provider error
+    if (draft.providerTemplateName) {
+      try {
+        await syncOrSubmitDraftTemplate(draft);
+        await draft.save();
+      } catch {
+        // Non-fatal on draft open; live polling or confirm will report explicit provider error
+      }
     }
 
     res.status(201).json({ success: true, draft });
@@ -941,7 +956,7 @@ router.post('/drafts', authenticate, async (req: AuthRequest, res: Response) => 
         {
           id: `msg_${crypto.randomUUID().slice(0, 8)}`,
           role: 'assistant',
-          content: 'Would you like to edit this message or continue to recipient selection?',
+          content: 'Would you like to edit this message or proceed?',
           createdAt: new Date().toISOString(),
         },
       ],
@@ -1002,7 +1017,7 @@ router.get('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Respo
     res.status(404).json({ success: false, message: 'Draft not found.' });
     return;
   }
-  if ((draft.step === 'recipients' || draft.step === 'review') && draft.body.trim()) {
+  if (draft.providerTemplateName && draft.body.trim()) {
     try {
       const prevStatus = draft.providerTemplateStatus;
       const prevName = draft.providerTemplateName;
@@ -1021,6 +1036,18 @@ router.get('/drafts/:draftId/template-status', authenticate, async (req: AuthReq
   const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
   if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
     res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+  if (!draft.providerTemplateName) {
+    res.json({
+      success: true,
+      templateName: null,
+      status: 'NOT_SUBMITTED',
+      submittedAt: null,
+      approvedAt: null,
+      rejectionReason: null,
+      draft,
+    });
     return;
   }
   try {
@@ -1245,17 +1272,6 @@ router.patch('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Res
       });
     }
   }
-  if ((draft.step === 'recipients' || draft.step === 'review') && draft.body.trim() && !draft.providerTemplateName) {
-    try {
-      await syncOrSubmitDraftTemplate(draft);
-    } catch (err) {
-      res.status(502).json({
-        success: false,
-        message: err instanceof Error ? err.message : 'Failed to submit template to Meta for WhatsApp approval.',
-      });
-      return;
-    }
-  }
   draft.updatedBy = {
     userId: req.user!.userId,
     name: req.user!.name,
@@ -1266,21 +1282,25 @@ router.patch('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Res
   res.json({ success: true, draft });
 });
 
-router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res: Response) => {
-  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
-  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
-    res.status(404).json({ success: false, message: 'Draft not found.' });
-    return;
-  }
+interface DraftTurnResult {
+  status: number;
+  payload: Record<string, unknown>;
+  savedDraft?: ICampaignDraft;
+  action?: string;
+  assistantMessage?: string;
+  userMsgId?: string;
+  assistantMsgId?: string;
+}
 
-  const { message, clientRevision } = req.body as { message?: string; clientRevision?: number };
-  const cleanMsg = String(message || '').trim();
-  if (!cleanMsg) {
-    res.status(400).json({ success: false, message: 'Message cannot be empty.' });
-    return;
-  }
-
-  // Snapshot canonical state at request start so stale AI responses never overwrite newer manual edits
+async function processDraftChatTurn(params: {
+  draft: ICampaignDraft;
+  cleanMsg: string;
+  displayUserMessage?: string;
+  clientRevision?: number;
+  user: { userId: string; name: string; email: string };
+}): Promise<DraftTurnResult> {
+  const { draft, cleanMsg, clientRevision, user } = params;
+  const userDisplay = (params.displayUserMessage || cleanMsg).trim();
   const requestRevision = typeof clientRevision === 'number' ? clientRevision : draft.canonicalRevision;
   const hasExistingDraft = Boolean(draft.heading.trim() || draft.body.trim());
 
@@ -1312,55 +1332,68 @@ router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res:
         }
       }
 
+      const userMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+      const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+      const assistantContent =
+        "Done — I've applied the spelling correction and updated your WhatsApp preview. Would you like any other changes or shall we proceed?";
       draft.chatMessages.push(
         {
-          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          id: userMsgId,
           role: 'user',
-          content: cleanMsg,
+          content: userDisplay,
           createdAt: new Date().toISOString(),
         },
         {
-          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          id: assistantMsgId,
           role: 'assistant',
-          content:
-            "Done — I've applied the spelling correction and updated your WhatsApp preview. Would you like any other changes or continue to recipient selection?",
+          content: assistantContent,
           createdAt: new Date().toISOString(),
         }
       );
-      draft.updatedBy = {
-        userId: req.user!.userId,
-        name: req.user!.name,
-        email: req.user!.email,
-      };
+      draft.updatedBy = { userId: user.userId, name: user.name, email: user.email };
       await draft.save();
-      res.json({ success: true, action: 'draft', providerUsed: 'demo', isDemoResponse: false, draft });
-      return;
+      return {
+        status: 200,
+        savedDraft: draft,
+        action: 'draft',
+        assistantMessage: assistantContent,
+        userMsgId,
+        assistantMsgId,
+        payload: { success: true, action: 'draft', providerUsed: 'demo', isDemoResponse: false, draft },
+      };
     }
 
     if (rejectsSpellingFix) {
       draft.pendingSpellingFix = null;
+      const userMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+      const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+      const assistantContent =
+        'No problem — keeping your wording unchanged. Let me know if you want other edits or want to proceed.';
       draft.chatMessages.push(
         {
-          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          id: userMsgId,
           role: 'user',
-          content: cleanMsg,
+          content: userDisplay,
           createdAt: new Date().toISOString(),
         },
         {
-          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          id: assistantMsgId,
           role: 'assistant',
-          content: 'No problem — keeping your wording unchanged. Let me know if you want other edits or want to continue to recipients.',
+          content: assistantContent,
           createdAt: new Date().toISOString(),
         }
       );
-      draft.updatedBy = {
-        userId: req.user!.userId,
-        name: req.user!.name,
-        email: req.user!.email,
-      };
+      draft.updatedBy = { userId: user.userId, name: user.name, email: user.email };
       await draft.save();
-      res.json({ success: true, action: 'question', providerUsed: 'demo', isDemoResponse: false, draft });
-      return;
+      return {
+        status: 200,
+        savedDraft: draft,
+        action: 'question',
+        assistantMessage: assistantContent,
+        userMsgId,
+        assistantMsgId,
+        payload: { success: true, action: 'question', providerUsed: 'demo', isDemoResponse: false, draft },
+      };
     }
   }
 
@@ -1386,28 +1419,37 @@ router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res:
       draftVersions: draft.draftVersions || [],
     });
   } catch (err) {
-    res.status(502).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'Unable to generate campaign draft.',
-    });
-    return;
+    return {
+      status: 502,
+      payload: {
+        success: false,
+        message: err instanceof Error ? err.message : 'Unable to generate campaign draft.',
+      },
+    };
   }
 
   // Re-fetch latest draft from MongoDB to check if a manual edit happened while AI was generating
   const latestDraft = await CampaignDraftModel.findOne({ draftId: draft.draftId });
   if (!latestDraft) {
-    res.status(404).json({ success: false, message: 'Draft no longer exists.' });
-    return;
+    return {
+      status: 404,
+      payload: { success: false, message: 'Draft no longer exists.' },
+    };
   }
 
-  if (latestDraft.canonicalRevision > requestRevision && !['show_versions', 'restore_version'].includes(aiResult.action)) {
-    res.status(409).json({
-      success: false,
-      staleRevision: true,
-      message: 'Draft was manually edited while AI was responding; newer manual revision preserved.',
-      draft: latestDraft,
-    });
-    return;
+  if (
+    latestDraft.canonicalRevision > requestRevision &&
+    !['show_versions', 'restore_version'].includes(aiResult.action)
+  ) {
+    return {
+      status: 409,
+      payload: {
+        success: false,
+        staleRevision: true,
+        message: 'Draft was manually edited while AI was responding; newer manual revision preserved.',
+        draft: latestDraft,
+      },
+    };
   }
 
   latestDraft.pendingSpellingFix = null;
@@ -1416,40 +1458,36 @@ router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res:
     recordDraftVersion(latestDraft, 'ai_create', 'Initial template');
   }
 
+  const userMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+  const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
   const userChatMsg = {
-    id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+    id: userMsgId,
     role: 'user' as const,
-    content: cleanMsg,
+    content: userDisplay,
     createdAt: new Date().toISOString(),
   };
 
+  let finalAssistantMessage = aiResult.assistantMessage;
+
   if (aiResult.action === 'advance_to_recipients') {
     latestDraft.chatMessages.push(userChatMsg, {
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      id: assistantMsgId,
       role: 'assistant' as const,
-      content: aiResult.assistantMessage,
+      content: finalAssistantMessage,
       createdAt: new Date().toISOString(),
     });
     latestDraft.step = 'recipients';
     latestDraft.awaitingConfirmation = false;
-    try {
-      await syncOrSubmitDraftTemplate(latestDraft);
-    } catch (err) {
-      res.status(502).json({
-        success: false,
-        message: err instanceof Error ? err.message : 'Failed to submit template to Meta for WhatsApp approval.',
-      });
-      return;
-    }
   } else if (aiResult.action === 'show_versions') {
     const cards = [...(latestDraft.draftVersions || [])];
+    finalAssistantMessage =
+      cards.length > 0
+        ? aiResult.assistantMessage
+        : 'No saved template versions yet — once your first draft is created, every version will appear here.';
     latestDraft.chatMessages.push(userChatMsg, {
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      id: assistantMsgId,
       role: 'assistant' as const,
-      content:
-        cards.length > 0
-          ? aiResult.assistantMessage
-          : 'No saved template versions yet — once your first draft is created, every version will appear here.',
+      content: finalAssistantMessage,
       createdAt: new Date().toISOString(),
       ...(cards.length > 0 ? { versionCards: cards } : {}),
     });
@@ -1475,13 +1513,14 @@ router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res:
     }
 
     if (!targetVer) {
+      finalAssistantMessage =
+        versions.length <= 1
+          ? 'You are currently viewing the first saved template version — there are no earlier versions to revert to yet.'
+          : `Version #${aiResult.targetVersionNumber || ''} was not found. Ask me to "show previous templates" to view all saved cards.`;
       latestDraft.chatMessages.push(userChatMsg, {
-        id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+        id: assistantMsgId,
         role: 'assistant' as const,
-        content:
-          versions.length <= 1
-            ? 'You are currently viewing the first saved template version — there are no earlier versions to revert to yet.'
-            : `Version #${aiResult.targetVersionNumber || ''} was not found. Ask me to "show previous templates" to view all saved cards.`,
+        content: finalAssistantMessage,
         createdAt: new Date().toISOString(),
       });
     } else {
@@ -1499,10 +1538,11 @@ router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res:
         { campaignId: latestDraft.campaignId },
         { $set: { title: latestDraft.title } }
       );
+      finalAssistantMessage = `Restored Version #${targetVer.versionNumber} (${targetVer.heading || targetVer.title}) into your WhatsApp preview. Would you like further edits or shall we proceed?`;
       latestDraft.chatMessages.push(userChatMsg, {
-        id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+        id: assistantMsgId,
         role: 'assistant' as const,
-        content: `Restored Version #${targetVer.versionNumber} (${targetVer.heading || targetVer.title}) into your WhatsApp preview. Would you like further edits or continue to recipient selection?`,
+        content: finalAssistantMessage,
         createdAt: new Date().toISOString(),
       });
     }
@@ -1523,35 +1563,431 @@ router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res:
       { $set: { title: latestDraft.title } }
     );
     latestDraft.chatMessages.push(userChatMsg, {
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      id: assistantMsgId,
       role: 'assistant' as const,
-      content: aiResult.assistantMessage,
+      content: finalAssistantMessage,
       createdAt: new Date().toISOString(),
     });
   } else {
-    // Question state
     latestDraft.awaitingConfirmation = false;
     latestDraft.chatMessages.push(userChatMsg, {
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      id: assistantMsgId,
       role: 'assistant' as const,
-      content: aiResult.assistantMessage,
+      content: finalAssistantMessage,
       createdAt: new Date().toISOString(),
     });
   }
 
-  latestDraft.updatedBy = {
-    userId: req.user!.userId,
-    name: req.user!.name,
-    email: req.user!.email,
-  };
+  latestDraft.updatedBy = { userId: user.userId, name: user.name, email: user.email };
   await latestDraft.save();
+
+  return {
+    status: 200,
+    savedDraft: latestDraft,
+    action: aiResult.action,
+    assistantMessage: finalAssistantMessage,
+    userMsgId,
+    assistantMsgId,
+    payload: {
+      success: true,
+      action: aiResult.action,
+      providerUsed: aiResult.providerUsed,
+      isDemoResponse: aiResult.isDemoResponse,
+      draft: latestDraft,
+    },
+  };
+}
+
+router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { message, clientRevision } = req.body as { message?: string; clientRevision?: number };
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg) {
+    res.status(400).json({ success: false, message: 'Message cannot be empty.' });
+    return;
+  }
+
+  const result = await processDraftChatTurn({
+    draft,
+    cleanMsg,
+    clientRevision,
+    user: req.user!,
+  });
+  res.status(result.status).json(result.payload);
+});
+
+router.post('/drafts/:draftId/voice', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const {
+    audioBase64,
+    mimeType = 'audio/webm',
+    languageMode = 'auto',
+    ttsProvider = 'auto',
+    voiceReplyEnabled = true,
+    clientRevision,
+  } = req.body as {
+    audioBase64?: string;
+    mimeType?: string;
+    languageMode?: VoiceLanguageMode;
+    ttsProvider?: VoiceTtsProviderChoice;
+    voiceReplyEnabled?: boolean;
+    clientRevision?: number;
+  };
+
+  if (!audioBase64 || typeof audioBase64 !== 'string') {
+    res.status(400).json({ success: false, message: 'Audio recording data is required.' });
+    return;
+  }
+
+  let sttResult;
+  try {
+    sttResult = await transcribeVoiceCommand({
+      audioBase64,
+      mimeType,
+      languageMode,
+      hasExistingDraft: Boolean(draft.heading.trim() || draft.body.trim()),
+    });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Unable to transcribe recorded voice message.',
+    });
+    return;
+  }
+
+  const turn = await processDraftChatTurn({
+    draft,
+    cleanMsg: sttResult.englishCommand,
+    displayUserMessage: sttResult.transcript,
+    clientRevision,
+    user: req.user!,
+  });
+
+  if (turn.status !== 200 || !turn.savedDraft) {
+    res.status(turn.status).json(turn.payload);
+    return;
+  }
+
+  const spokenText = await buildMatchedSpokenReply({
+    assistantMessage: turn.assistantMessage || '',
+    action: turn.action || 'draft',
+    draftHeading: turn.savedDraft.heading,
+    draftBody: turn.savedDraft.body,
+    spokenLanguage: sttResult.spokenLanguage,
+    awaitingConfirmation: turn.savedDraft.awaitingConfirmation,
+    hasVersionCards: (turn.savedDraft.draftVersions || []).length > 0,
+  });
+
+  const replyLanguage = sttResult.spokenLanguage;
+  const synth = voiceReplyEnabled
+    ? await synthesizeVoiceReply({
+        text: spokenText,
+        language: replyLanguage,
+        providerOverride: ttsProvider,
+      })
+    : {
+        audioBase64: null,
+        mimeType: null,
+        providerUsed: 'none' as const,
+        voiceProfile: resolveVoiceProfile(replyLanguage).voiceProfile,
+        spokenText,
+        spokenLanguage: replyLanguage,
+      };
+
+  // Attach voice metadata onto newly appended user & assistant messages matching the user's spoken language
+  const updatedUserMsg = turn.savedDraft.chatMessages.find((m) => m.id === turn.userMsgId);
+  if (updatedUserMsg) {
+    updatedUserMsg.voiceMeta = {
+      inputMode: 'voice',
+      spokenLanguage: replyLanguage,
+      sttProvider: sttResult.sttProvider,
+    };
+  }
+  const updatedAssistantMsg = turn.savedDraft.chatMessages.find((m) => m.id === turn.assistantMsgId);
+  if (updatedAssistantMsg) {
+    if (spokenText) {
+      updatedAssistantMsg.content = spokenText;
+    }
+    updatedAssistantMsg.voiceMeta = {
+      inputMode: 'voice',
+      spokenLanguage: replyLanguage,
+      spokenText,
+      sttProvider: sttResult.sttProvider,
+      ttsProvider: synth.providerUsed,
+      voiceProfile: synth.voiceProfile,
+      ...(synth.ttsWarning ? { ttsWarning: synth.ttsWarning } : {}),
+    };
+  }
+  await turn.savedDraft.save();
+
+  res.json({
+    ...turn.payload,
+    draft: turn.savedDraft,
+    voice: {
+      transcript: sttResult.transcript,
+      englishCommand: sttResult.englishCommand,
+      spokenLanguage: replyLanguage,
+      spokenText,
+      sttProvider: sttResult.sttProvider,
+      ttsProvider: synth.providerUsed,
+      voiceProfile: synth.voiceProfile,
+      ttsWarning: synth.ttsWarning,
+      audioBase64: synth.audioBase64,
+      mimeType: synth.mimeType,
+    },
+  });
+});
+
+router.post('/voice/tts', authenticate, async (req: AuthRequest, res: Response) => {
+  const { text, language, ttsProvider = 'auto' } = req.body as {
+    text?: string;
+    language?: 'auto' | 'en' | 'ta';
+    ttsProvider?: VoiceTtsProviderChoice;
+  };
+  const cleanText = String(text || '').trim();
+  if (!cleanText) {
+    res.status(400).json({ success: false, message: 'Text is required for speech synthesis.' });
+    return;
+  }
+
+  const resolvedLang =
+    language === 'en' || language === 'ta' ? language : detectSpokenLanguage(cleanText);
+  const synth = await synthesizeVoiceReply({
+    text: cleanText.slice(0, 480),
+    language: resolvedLang,
+    providerOverride: ttsProvider,
+  });
 
   res.json({
     success: true,
-    action: aiResult.action,
-    providerUsed: aiResult.providerUsed,
-    isDemoResponse: aiResult.isDemoResponse,
-    draft: latestDraft,
+    ...synth,
+  });
+});
+
+async function executeRecipientAssistantTurn(params: {
+  draft: ICampaignDraft;
+  commandEnglish: string;
+  userDisplay: string;
+  spokenLanguage: 'en' | 'ta';
+  clientSelectedEmployeeIds?: string[];
+  user: { userId: string; name: string; email: string };
+}) {
+  const { draft, commandEnglish, userDisplay, spokenLanguage, clientSelectedEmployeeIds, user } = params;
+  if (Array.isArray(clientSelectedEmployeeIds)) {
+    draft.selectedEmployeeIds = Array.from(new Set(clientSelectedEmployeeIds.map(String)));
+  }
+
+  const result = await processRecipientAssistantCommand({
+    userMessage: commandEnglish,
+    originalUserMessage: userDisplay,
+    draft: {
+      selectedEmployeeIds: draft.selectedEmployeeIds,
+      recipientPendingState: draft.recipientPendingState ?? null,
+      recipientChatMessages: draft.recipientChatMessages || [],
+    },
+    spokenLanguage,
+  });
+
+  if (!Array.isArray(draft.recipientChatMessages)) {
+    draft.recipientChatMessages = [];
+  }
+
+  const userMsgId = `rmsg_${crypto.randomUUID().slice(0, 8)}`;
+  const assistantMsgId = `rmsg_${crypto.randomUUID().slice(0, 8)}`;
+
+  draft.selectedEmployeeIds = result.selectedEmployeeIds;
+  draft.recipientPendingState = result.pendingState;
+  draft.recipientChatMessages.push(
+    {
+      id: userMsgId,
+      role: 'user',
+      content: userDisplay,
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: result.replyText,
+      createdAt: new Date().toISOString(),
+      ...(result.candidateOptions && result.candidateOptions.length > 0
+        ? {
+            candidateOptions: result.candidateOptions,
+            listMode: result.listMode,
+            candidateAction: result.candidateAction,
+            departmentName: result.departmentName,
+          }
+        : {}),
+    }
+  );
+  draft.updatedBy = { userId: user.userId, name: user.name, email: user.email };
+  await draft.save();
+
+  return {
+    draft,
+    replyText: result.replyText,
+    uiEffect: result.uiEffect,
+    userMsgId,
+    assistantMsgId,
+  };
+}
+
+router.post('/drafts/:draftId/recipient-chat', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { message, selectedEmployeeIds, preferredLanguage } = req.body as {
+    message?: string;
+    selectedEmployeeIds?: string[];
+    preferredLanguage?: 'en' | 'ta';
+  };
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg) {
+    res.status(400).json({ success: false, message: 'Message cannot be empty.' });
+    return;
+  }
+
+  const detected = detectSpokenLanguage(cleanMsg);
+  const replyLang: 'en' | 'ta' = detected === 'ta' ? 'ta' : preferredLanguage === 'ta' && /^(?:ok|okay|yes|proceed)$/i.test(cleanMsg) ? 'ta' : 'en';
+  const englishCommand = detected === 'ta' ? await translateTamilToEnglishRecipientCommand(cleanMsg) : cleanMsg;
+
+  const turn = await executeRecipientAssistantTurn({
+    draft,
+    commandEnglish: englishCommand,
+    userDisplay: cleanMsg,
+    spokenLanguage: replyLang,
+    clientSelectedEmployeeIds: selectedEmployeeIds,
+    user: req.user!,
+  });
+
+  res.json({
+    success: true,
+    draft: turn.draft,
+    uiEffect: turn.uiEffect,
+  });
+});
+
+router.post('/drafts/:draftId/recipient-voice', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const {
+    audioBase64,
+    mimeType = 'audio/webm',
+    languageMode = 'auto',
+    ttsProvider = 'auto',
+    voiceReplyEnabled = true,
+    selectedEmployeeIds,
+  } = req.body as {
+    audioBase64?: string;
+    mimeType?: string;
+    languageMode?: VoiceLanguageMode;
+    ttsProvider?: VoiceTtsProviderChoice;
+    voiceReplyEnabled?: boolean;
+    selectedEmployeeIds?: string[];
+  };
+
+  if (!audioBase64 || typeof audioBase64 !== 'string') {
+    res.status(400).json({ success: false, message: 'Audio recording data is required.' });
+    return;
+  }
+
+  let sttResult;
+  try {
+    sttResult = await transcribeVoiceCommand({
+      audioBase64,
+      mimeType,
+      languageMode,
+      hasExistingDraft: true,
+      context: 'recipient',
+    });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Unable to transcribe recorded voice message.',
+    });
+    return;
+  }
+
+  const turn = await executeRecipientAssistantTurn({
+    draft,
+    commandEnglish: sttResult.englishCommand,
+    userDisplay: sttResult.transcript,
+    spokenLanguage: sttResult.spokenLanguage,
+    clientSelectedEmployeeIds: selectedEmployeeIds,
+    user: req.user!,
+  });
+
+  const replyLanguage = sttResult.spokenLanguage;
+  const synth = voiceReplyEnabled
+    ? await synthesizeVoiceReply({
+        text: turn.replyText,
+        language: replyLanguage,
+        providerOverride: ttsProvider,
+      })
+    : {
+        audioBase64: null,
+        mimeType: null,
+        providerUsed: 'none' as const,
+        voiceProfile: resolveVoiceProfile(replyLanguage).voiceProfile,
+        spokenText: turn.replyText,
+        spokenLanguage: replyLanguage,
+      };
+
+  const list = turn.draft.recipientChatMessages || [];
+  const uMsg = list.find((m) => m.id === turn.userMsgId);
+  if (uMsg) {
+    uMsg.voiceMeta = {
+      inputMode: 'voice',
+      spokenLanguage: replyLanguage,
+      sttProvider: sttResult.sttProvider,
+    };
+  }
+  const aMsg = list.find((m) => m.id === turn.assistantMsgId);
+  if (aMsg) {
+    aMsg.voiceMeta = {
+      inputMode: 'voice',
+      spokenLanguage: replyLanguage,
+      spokenText: turn.replyText,
+      sttProvider: sttResult.sttProvider,
+      ttsProvider: synth.providerUsed,
+      voiceProfile: synth.voiceProfile,
+      ...(synth.ttsWarning ? { ttsWarning: synth.ttsWarning } : {}),
+    };
+  }
+  await turn.draft.save();
+
+  res.json({
+    success: true,
+    draft: turn.draft,
+    uiEffect: turn.uiEffect,
+    voice: {
+      transcript: sttResult.transcript,
+      englishCommand: sttResult.englishCommand,
+      spokenLanguage: replyLanguage,
+      spokenText: turn.replyText,
+      sttProvider: sttResult.sttProvider,
+      ttsProvider: synth.providerUsed,
+      voiceProfile: synth.voiceProfile,
+      ttsWarning: synth.ttsWarning,
+      audioBase64: synth.audioBase64,
+      mimeType: synth.mimeType,
+    },
   });
 });
 
@@ -1592,7 +2028,7 @@ router.post('/drafts/:draftId/versions/:versionNumber/restore', authenticate, as
     {
       id: `msg_${crypto.randomUUID().slice(0, 8)}`,
       role: 'assistant',
-      content: `Great choice! I've updated the right-side preview with Version #${target.versionNumber} (${target.heading || target.title}). Would you like to edit anything else or continue to recipient selection?`,
+      content: `Great choice! I've updated the right-side preview with Version #${target.versionNumber} (${target.heading || target.title}). Would you like to edit anything else or shall we proceed?`,
       createdAt: new Date().toISOString(),
     }
   );
@@ -1920,12 +2356,10 @@ router.post('/runs', authenticate, async (req: AuthRequest, res: Response) => {
 });
 
 // 8. Reports & AI Report Questions
-function findReportsCampaign() {
-  return CampaignModel.findOne({ title: /^Pongal Celebration(?: Notification)?$/i, deletedAt: null })
-    .sort({ updatedAt: -1 })
-    .select('campaignId title')
-    .lean();
-}
+router.get('/live-monitor', authenticate, async (_req: AuthRequest, res: Response) => {
+  const data = await getLiveMonitorRuns();
+  res.json({ success: true, ...data });
+});
 
 router.get('/reports', authenticate, async (req: AuthRequest, res: Response) => {
   try {
@@ -1933,20 +2367,30 @@ router.get('/reports', authenticate, async (req: AuthRequest, res: Response) => 
     const from = req.query.from ? String(req.query.from) : undefined;
     const to = req.query.to ? String(req.query.to) : undefined;
     const department = req.query.department ? String(req.query.department) : undefined;
-    const campaign = await findReportsCampaign();
-    const campaignId = campaign?.campaignId ?? 'no-reports-campaign';
+    const requestedCampaignId = req.query.campaignId ? String(req.query.campaignId).trim() : undefined;
     const granularity = req.query.granularity === 'month' ? 'month' : 'day';
 
-    const [analytics, departmentsList] = await Promise.all([
-      getDashboardAndReportAnalytics({ range, from, to, department, campaignId, granularity }),
+    const [analytics, departmentsList, campaignsList] = await Promise.all([
+      getDashboardAndReportAnalytics({
+        range,
+        from,
+        to,
+        department,
+        campaignId: requestedCampaignId || undefined,
+        granularity,
+      }),
       EmployeeModel.distinct('department'),
+      CampaignModel.find({ deletedAt: null })
+        .sort({ updatedAt: -1 })
+        .select('campaignId title')
+        .lean(),
     ]);
 
     res.json({
       success: true,
       ...analytics,
       filters: {
-        campaigns: campaign ? [{ campaignId: campaign.campaignId, title: campaign.title }] : [],
+        campaigns: campaignsList.map((c) => ({ campaignId: c.campaignId, title: c.title })),
         departments: departmentsList.sort(),
       },
     });
@@ -2026,17 +2470,21 @@ router.get('/reports/runs/:runId', authenticate, async (req: AuthRequest, res: R
 });
 
 router.post('/reports/ask', authenticate, async (req: AuthRequest, res: Response) => {
-  const { question } = req.body as { question?: string };
+  const { question, campaignId } = req.body as { question?: string; campaignId?: string };
   if (!question || !String(question).trim()) {
     res.status(400).json({ success: false, message: 'Please enter a reporting question.' });
     return;
   }
   try {
-    const campaign = await findReportsCampaign();
-    const answer = await answerReportQuestion(String(question), {
-      campaignId: campaign?.campaignId ?? 'no-reports-campaign',
-      title: campaign?.title ?? 'Pongal Celebration',
-    });
+    const selectedCampaign = campaignId
+      ? await CampaignModel.findOne({ campaignId: String(campaignId), deletedAt: null })
+          .select('campaignId title')
+          .lean()
+      : null;
+    const answer = await answerReportQuestion(
+      String(question),
+      selectedCampaign ? { campaignId: selectedCampaign.campaignId, title: selectedCampaign.title } : undefined
+    );
     res.json({ success: true, ...answer });
   } catch (err) {
     res.status(502).json({

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Activity, AlertTriangle, Pause, Play, RefreshCw, Sparkles, Users, X } from 'lucide-react';
+import { Activity, AlertTriangle, Pause, Play, Radio, RefreshCw, Sparkles, X } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { DashboardReportData, DateRangePreset, LiveMonitorRunRow, ReportRunRow } from '../types';
 import { DateToolbar } from '../components/DateToolbar';
@@ -126,6 +126,7 @@ export function ReportsPage() {
   const fromParam = searchParams.get('from') || '';
   const toParam = searchParams.get('to') || '';
   const deptParam = searchParams.get('department') || '';
+  const campaignParam = searchParams.get('campaignId') || '';
 
   const [report, setReport] = useState<DashboardReportData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -162,6 +163,7 @@ export function ReportsPage() {
           qs.set('to', toParam);
         }
         if (deptParam) qs.set('department', deptParam);
+        if (campaignParam) qs.set('campaignId', campaignParam);
 
         const res = await apiFetch<{ success: boolean } & DashboardReportData>(
           `/reports?${qs.toString()}`
@@ -181,7 +183,7 @@ export function ReportsPage() {
         if (!silent) setLoading(false);
       }
     },
-    [rangeParam, fromParam, toParam, deptParam]
+    [rangeParam, fromParam, toParam, deptParam, campaignParam]
   );
 
   useEffect(() => {
@@ -201,6 +203,7 @@ export function ReportsPage() {
     from?: string;
     to?: string;
     department?: string;
+    campaignId?: string;
   }) {
     const next = new URLSearchParams(searchParams);
     if (updates.range) {
@@ -217,7 +220,10 @@ export function ReportsPage() {
       if (updates.department) next.set('department', updates.department);
       else next.delete('department');
     }
-    next.delete('campaignId');
+    if (updates.campaignId !== undefined) {
+      if (updates.campaignId) next.set('campaignId', updates.campaignId);
+      else next.delete('campaignId');
+    }
     setSearchParams(next);
   }
 
@@ -232,7 +238,10 @@ export function ReportsPage() {
     try {
       const res = await apiFetch<{ success: boolean } & QaAnswer>('/reports/ask', {
         method: 'POST',
-        body: JSON.stringify({ question: q }),
+        body: JSON.stringify({
+          question: q,
+          campaignId: campaignParam || undefined,
+        }),
       });
       setQaAnswer(res);
     } catch (err) {
@@ -355,6 +364,14 @@ export function ReportsPage() {
           </button>
           <button
             type="button"
+            onClick={() => navigate('/live')}
+            className="btn-secondary h-8 px-3 text-[12.5px] text-[#074742] border-[#A6CBC4] hover:bg-[#E2F0ED]"
+          >
+            <Radio className="w-3.5 h-3.5" aria-hidden="true" />
+            Live Monitor
+          </button>
+          <button
+            type="button"
             onClick={() => void fetchReportData(false)}
             className="btn-secondary h-8 px-3 text-[12.5px]"
             aria-label="Refresh reports now"
@@ -384,13 +401,16 @@ export function ReportsPage() {
             </label>
             <select
               id="report-campaign-filter"
-              value={report?.filters?.campaigns[0]?.campaignId ?? ''}
-              disabled
+              value={campaignParam}
+              onChange={(e) => updateFilters({ campaignId: e.target.value })}
               className="field h-9 px-3 text-[13px]"
             >
-              {report?.filters?.campaigns.length ? report.filters.campaigns.map((campaign) => (
-                <option key={campaign.campaignId} value={campaign.campaignId}>{campaign.title}</option>
-              )) : <option value="">Pongal Celebration</option>}
+              <option value="">All campaigns</option>
+              {(report?.filters?.campaigns || []).map((campaign) => (
+                <option key={campaign.campaignId} value={campaign.campaignId}>
+                  {campaign.title}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -413,10 +433,10 @@ export function ReportsPage() {
             </select>
           </div>
 
-          {deptParam && (
+          {(deptParam || campaignParam) && (
             <button
               type="button"
-              onClick={() => updateFilters({ department: '' })}
+              onClick={() => updateFilters({ department: '', campaignId: '' })}
               className="btn-secondary h-9 px-3 text-[12.5px]"
             >
               Reset scoped filters
@@ -609,129 +629,29 @@ export function ReportsPage() {
         </div>
       </section>
 
-      {/* Live Campaign Queue & Delivery Monitor (includes pending Meta approvals, active sending, and failure diagnostics) */}
-      <section className="ops-card overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#DCE3DD] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#094D47] to-[#032623] text-[#5EEAD4] flex items-center justify-center shadow-sm">
-              <Activity className="w-4 h-4" aria-hidden="true" />
-            </span>
-            <div>
-              <h2 className="section-title">Live campaign &amp; approval monitor</h2>
-              <p className="text-[12.5px] text-[#56645C]">
-                Tracks queued campaigns awaiting Meta approval, active sends, live Sent / Delivered / Read / Failed counts, and exact failure reasons even after browser closes.
-              </p>
-            </div>
+      {/* Shortcut banner to dedicated Live Monitor */}
+      <section className="ops-card px-5 py-4 flex flex-wrap items-center justify-between gap-4 bg-gradient-to-r from-[#F4FAF8] to-white border-[#C5DDD7]">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#094D47] to-[#032623] text-[#5EEAD4] flex items-center justify-center shadow-sm shrink-0">
+            <Activity className="w-4 h-4" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-[14.5px] font-semibold text-[#18251F]">
+              Looking for active sends, scheduled countdowns, or today&apos;s live runs?
+            </h2>
+            <p className="text-[12.5px] text-[#56645C]">
+              Live monitoring and scheduled campaigns appear on the Live Monitor screen today and move into Reports automatically the next day.
+            </p>
           </div>
         </div>
-
-        <div className="divide-y divide-[#EBF0EB] bg-white">
-          {(report?.monitorRuns || []).length === 0 ? (
-            <div className="py-8 px-5 text-center text-[13.5px] text-[#56645C]">
-              No active or recent campaign runs match your current filters.
-            </div>
-          ) : (
-            (report?.monitorRuns || []).map((mr) => {
-              const awaitingApproval =
-                (mr.status === 'Queued' || mr.status === 'Scheduled') &&
-                mr.holdReason === 'awaiting_template_approval';
-              const statusText = awaitingApproval ? `${mr.status} · Pending Meta approval` : mr.status;
-              return (
-                <div key={mr.runId} className="p-4 md:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-[#F7F8F5]/70 transition-colors">
-                  <div className="space-y-1.5 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[15px] font-semibold text-[#18251F]">{mr.title}</span>
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[12px] font-medium ${runStatusBadgeStyle(mr.status, mr.holdReason)}`}
-                      >
-                        {(mr.status === 'Sending' || awaitingApproval) && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" aria-hidden="true" />
-                        )}
-                        {statusText}
-                      </span>
-                      {mr.providerTemplateName && (
-                        <span className="text-[11.5px] font-mono px-2 py-0.5 rounded bg-[#EEF4F2] border border-[#CDDDD9] text-[#074742]">
-                          {mr.providerTemplateName}
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[12.5px] text-[#56645C] tabular-nums flex flex-wrap gap-x-3 gap-y-0.5">
-                      <span>Requested: {mr.requestedSendAtIst}</span>
-                      {mr.actualStartedAtIst !== '—' && <span>Started: {mr.actualStartedAtIst}</span>}
-                      {mr.excludedCount > 0 && (
-                        <span className="text-[#9A5B13]">Pre-send excluded: {mr.excludedCount}</span>
-                      )}
-                    </div>
-                    {(mr.failureReasons.length > 0 || mr.actionableError) && (
-                      <div className="flex flex-wrap gap-1.5 pt-1">
-                        {mr.failureReasons.map((fr, idx) => (
-                          <span
-                            key={idx}
-                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#FDF0F0] border border-[#EBC7C7] text-[12px] text-[#A73535]"
-                          >
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                            <strong className="tabular-nums">{fr.count}×</strong> {fr.reason}
-                          </span>
-                        ))}
-                        {mr.failureReasons.length === 0 && mr.actionableError && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#FDF0F0] border border-[#EBC7C7] text-[12px] text-[#A73535]">
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                            {mr.actionableError}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-3 shrink-0">
-                    <div className="grid grid-cols-5 gap-2 text-center bg-[#F7F8F5] border border-[#DCE3DD] rounded-xl px-3 py-2 text-[12px] tabular-nums">
-                      <div>
-                        <div className="text-[#56645C]">Total</div>
-                        <div className="font-semibold text-[#18251F] text-[14px]">{mr.metrics.totalDestinations}</div>
-                      </div>
-                      <div>
-                        <div className="text-[#56645C]">Sent</div>
-                        <div className="font-semibold text-[#074742] text-[14px]">{mr.metrics.sentCount}</div>
-                      </div>
-                      <div>
-                        <div className="text-[#56645C]">Delivered</div>
-                        <div className="font-semibold text-[#0D6B63] text-[14px]">{mr.metrics.deliveredCount}</div>
-                      </div>
-                      <div>
-                        <div className="text-[#56645C]">Read</div>
-                        <div className="font-semibold text-[#2563EB] text-[14px]">{mr.metrics.readCount}</div>
-                      </div>
-                      <div>
-                        <div className="text-[#56645C]">Failed</div>
-                        <div className="font-semibold text-[#B43838] text-[14px]">{mr.metrics.failedCount}</div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void openRunDrilldown(mr)}
-                        className="btn-secondary h-9 px-3 text-[12.5px]"
-                      >
-                        Outcomes &amp; reasons
-                      </button>
-                      <button
-                        type="button"
-                        disabled={reusingRunId === mr.runId}
-                        onClick={() => void handleReuseTemplateForNewRecipients(mr.campaignId, mr.runId)}
-                        className="btn-secondary h-9 px-3 text-[12.5px] text-[#074742] border-[#A6CBC4] hover:bg-[#E2F0ED] disabled:opacity-50"
-                        title="Reuse this campaign template and pick different recipients"
-                      >
-                        <Users className="w-3.5 h-3.5" aria-hidden="true" />
-                        {reusingRunId === mr.runId ? 'Opening…' : 'Use for other recipients'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
+        <button
+          type="button"
+          onClick={() => navigate('/live')}
+          className="btn-primary h-9 px-4 text-[13px] shrink-0"
+        >
+          <Radio className="w-3.5 h-3.5" aria-hidden="true" />
+          Open Live Monitor
+        </button>
       </section>
 
       {/* Department Breakdown Table */}

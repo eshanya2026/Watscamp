@@ -61,7 +61,7 @@ export function PhoneFrame({
   size = 'lg',
 }: {
   message: MessageParts;
-  size?: 'lg' | 'sm';
+  size?: 'lg' | 'sm' | 'xs';
 }) {
   const time = useClock();
   const { prefix, heading, body, footer } = resolveMessage(message);
@@ -69,7 +69,9 @@ export function PhoneFrame({
   const frameDimensions: CSSProperties =
     size === 'lg'
       ? { width: 'min(100%, 320px)', height: 'min(540px, calc(100dvh - 280px))', minHeight: '440px' }
-      : { width: 'min(100%, 300px)', height: 'min(500px, calc(100dvh - 300px))', minHeight: '410px' };
+      : size === 'sm'
+        ? { width: 'min(100%, 280px)', height: 'min(480px, calc(100dvh - 300px))', minHeight: '390px' }
+        : { width: 'min(100%, 236px)', height: 'min(420px, calc(100dvh - 300px))', minHeight: '350px' };
 
   return (
     <div
@@ -184,6 +186,7 @@ export function PreviewStage({
   children,
   className = '',
   replacePhone,
+  phoneSize = 'lg',
 }: {
   message: MessageParts;
   sheenKey?: string;
@@ -191,10 +194,12 @@ export function PreviewStage({
   className?: string;
   /** Rendered in place of the phone (e.g. the manual editor). */
   replacePhone?: ReactNode;
+  phoneSize?: 'lg' | 'sm' | 'xs';
 }) {
+  const compact = phoneSize === 'xs';
   return (
     <div
-      className={`studio-grid relative overflow-hidden rounded-2xl border border-[#CDDDD9] flex flex-col items-center justify-center gap-4 px-5 py-6 ${className}`}
+      className={`studio-grid relative overflow-hidden rounded-2xl border border-[#CDDDD9] flex flex-col items-center justify-center ${compact ? 'gap-3 px-3 py-4' : 'gap-4 px-5 py-6'} ${className}`}
     >
       {!replacePhone && (
         <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-[#CDDDD9] shadow-md text-[11.5px] font-medium text-[#445C59]">
@@ -213,7 +218,7 @@ export function PreviewStage({
           className="relative w-full flex justify-center"
           style={{ viewTransitionName: 'phone-preview' } as CSSProperties}
         >
-          <PhoneFrame message={message} />
+          <PhoneFrame message={message} size={phoneSize} />
         </div>
       )}
 

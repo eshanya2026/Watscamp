@@ -6,7 +6,7 @@ interface AuthContextValue {
   user: AuthUser | null;
   runtime: RuntimeInfo | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string, remember?: boolean) => Promise<void>;
   logout: () => void;
 }
 
@@ -63,7 +63,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  async function login(email: string, password: string) {
+  async function login(email: string, password: string, remember = true) {
     const res = await apiFetch<{ token: string; user: AuthUser; runtime: RuntimeInfo }>(
       '/auth/login',
       {
@@ -71,7 +71,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         body: JSON.stringify({ email, password }),
       }
     );
-    setStoredToken(res.token);
+    setStoredToken(res.token, remember);
     setUser(res.user);
     setRuntime(res.runtime);
   }

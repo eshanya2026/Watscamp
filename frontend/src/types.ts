@@ -63,9 +63,11 @@ export interface LiveMonitorRunRow {
   providerTemplateStatus: string;
   actionableError?: string;
   providerDiagnostics?: string;
+  requestedSendAt?: string;
   requestedSendAtIst: string;
   actualStartedAtIst: string;
   completedAtIst: string;
+  confirmedAtIst?: string;
   departments: string[];
   excludedCount: number;
   metrics: {
@@ -219,6 +221,39 @@ export interface PendingSpellingFix {
   summary: string;
 }
 
+export interface VoiceChatMeta {
+  inputMode?: 'voice' | 'text';
+  spokenLanguage?: 'en' | 'ta';
+  spokenText?: string;
+  sttProvider?: string;
+  ttsProvider?: 'sarvam' | 'verba' | 'gemini' | 'none';
+  voiceProfile?: string;
+  ttsWarning?: string;
+}
+
+export interface RecipientCandidateOption {
+  employeeId: string;
+  selectionNumber: number;
+  positionInDept?: number;
+  name: string;
+  department: string;
+  designation: string;
+  maskedNumber: string;
+  phoneLast4?: string;
+}
+
+export interface RecipientChatMessage {
+  id: string;
+  role: 'assistant' | 'user';
+  content: string;
+  createdAt: string;
+  candidateOptions?: RecipientCandidateOption[];
+  listMode?: 'disambiguate' | 'department_list';
+  candidateAction?: 'select' | 'deselect';
+  departmentName?: string;
+  voiceMeta?: VoiceChatMeta;
+}
+
 export interface DraftChatMessage {
   id: string;
   role: 'assistant' | 'user';
@@ -226,6 +261,7 @@ export interface DraftChatMessage {
   createdAt: string;
   versionCards?: DraftVersionSnapshot[];
   spellingFixOffer?: PendingSpellingFix & { applied?: boolean };
+  voiceMeta?: VoiceChatMeta;
 }
 
 export interface CampaignDraft {
@@ -255,6 +291,7 @@ export interface CampaignDraft {
   templateApprovedAt?: string;
   templateRejectionReason?: string;
   chatMessages: DraftChatMessage[];
+  recipientChatMessages?: RecipientChatMessage[];
   selectedEmployeeIds: string[];
   sourceCampaignId?: string;
   sourceRunId?: string;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -12,11 +12,15 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  MessageSquare,
+  Mic,
   Pencil,
   RotateCcw,
   Search,
   Sparkles,
+  Square,
   UserRound,
+  Volume2,
   X,
 } from 'lucide-react';
 import { apiFetch } from '../api/client';
@@ -94,24 +98,56 @@ interface ConfirmedRunView {
   };
 }
 
-function formatIstPreviewFromInputs(dateStr: string, timeStr: string): string {
-  if (!dateStr || !timeStr) return 'scheduled time';
-  const dt = new Date(`${dateStr}T${timeStr}:00+05:30`);
-  if (Number.isNaN(dt.getTime())) return 'scheduled time';
-  const day = dt.toLocaleDateString('en-IN', {
-    day: 'numeric',
-    month: 'short',
-    timeZone: 'Asia/Kolkata',
+function detectDraftConversationLanguage(draft: CampaignDraft | null): 'en' | 'ta' {
+  if (!draft) return 'en';
+  const combined = [...(draft.recipientChatMessages || []), ...(draft.chatMessages || [])].reverse();
+  for (const msg of combined) {
+    if (msg.voiceMeta?.spokenLanguage === 'ta' || msg.voiceMeta?.spokenLanguage === 'en') {
+      return msg.voiceMeta.spokenLanguage;
+    }
+    if (/[\u0B80-\u0BFF]/.test(msg.content)) {
+      return 'ta';
+    }
+    if (/\b(?:pannu|pannunga|kaattu|kaattunga|sollu|sollunga|naalaiku|venum|vendam|illa|iruku|podu|maathu)\b/i.test(msg.content)) {
+      return 'ta';
+    }
+  }
+  return 'en';
+}
+
+type RecipientUiEffect =
+  | { type: 'none' }
+  | { type: 'filter_department'; department: string }
+  | { type: 'clear_filters' }
+  | { type: 'proceed_to_live_monitor'; delayMs: number }
+  | {
+      type: 'proceed_to_schedule_review';
+      scheduledDate: string;
+      scheduledTime: string;
+      delayMs: number;
+    };
+
+function formatRecordingSeconds(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      if (comma === -1) {
+        reject(new Error('Failed to encode audio recording.'));
+        return;
+      }
+      resolve(result.slice(comma + 1));
+    };
+    reader.onerror = () => reject(new Error('Failed to read recorded audio.'));
+    reader.readAsDataURL(blob);
   });
-  const time = dt
-    .toLocaleTimeString('en-IN', {
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-      timeZone: 'Asia/Kolkata',
-    })
-    .toUpperCase();
-  return `${day}, ${time} IST`;
 }
 
 const idleChatPrompts = [
@@ -144,6 +180,29 @@ export function CampaignWorkspacePage() {
   const latestRevisionRef = useRef<number>(1);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Voice chat & TTS playback state
+  const [recordingState, setRecordingState] = useState<'idle' | 'recording' | 'processing'>('idle');
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [voiceStatusNote, setVoiceStatusNote] = useState('');
+  const [playingMsgId, setPlayingMsgId] = useState<string | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<number | null>(null);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const discardRecordingRef = useRef(false);
+  const advanceStepTimerRef = useRef<number | null>(null);
+  const voiceTargetRef = useRef<'template' | 'recipient'>('template');
+  const recipientActionTimerRef = useRef<number | null>(null);
+
+  // Recipient AI Assistant state
+  const [recipientAiOpen, setRecipientAiOpen] = useState(false);
+  const [recipientPopupDismissed, setRecipientPopupDismissed] = useState(false);
+  const [recipientChatInput, setRecipientChatInput] = useState('');
+  const [recipientAiPending, setRecipientAiPending] = useState(false);
+  const recipientChatEndRef = useRef<HTMLDivElement>(null);
+  const recipientTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Recipient Picker state
   const [search, setSearch] = useState('');
@@ -227,16 +286,38 @@ export function CampaignWorkspacePage() {
     }
   }, [schedDate]);
 
+  // Cleanup mic stream, active voice playback, and pending step-advance timer on unmount
+  useEffect(() => {
+    return () => {
+      if (advanceStepTimerRef.current) window.clearTimeout(advanceStepTimerRef.current);
+      if (recipientActionTimerRef.current) window.clearTimeout(recipientActionTimerRef.current);
+      if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        discardRecordingRef.current = true;
+        mediaRecorderRef.current.stop();
+      }
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      activeAudioRef.current?.pause();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
   // Auto-scroll chat
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [draft?.chatMessages.length, aiPending, idlePromptCount]);
 
+  useEffect(() => {
+    recipientChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [draft?.recipientChatMessages?.length, recipientAiPending, recipientAiOpen]);
+
   const isChatStep = draft?.step === 'chat' || draft?.step === 'preview';
   const hasComposerInput = Boolean(composerText.trim());
   useEffect(() => {
     setIdlePromptCount(0);
-    if (!isChatStep || aiPending || editing || hasComposerInput) return;
+    if (!isChatStep || aiPending || editing || hasComposerInput || recordingState !== 'idle') return;
 
     let timeouts: number[] = [];
     const clearTimers = () => timeouts.forEach((timeout) => window.clearTimeout(timeout));
@@ -415,7 +496,12 @@ export function CampaignWorkspacePage() {
   const isTmplApproved = currentTmplStatus === 'APPROVED';
   const isTmplRejected = ['REJECTED', 'DISABLED', 'PAUSED', 'DELETED'].includes(currentTmplStatus);
   const isTmplPending =
-    Boolean(draft && (draft.step === 'recipients' || draft.step === 'review') && draft.body.trim()) &&
+    Boolean(
+      draft &&
+        draft.providerTemplateName &&
+        (draft.step === 'recipients' || draft.step === 'review') &&
+        draft.body.trim()
+    ) &&
     !isTmplApproved &&
     !isTmplRejected;
 
@@ -523,6 +609,31 @@ export function CampaignWorkspacePage() {
     }
   }
 
+  function applyChatTurnDraft(nextDraft: CampaignDraft, action: string, prevStep: CampaignDraft['step']) {
+    if (advanceStepTimerRef.current) {
+      window.clearTimeout(advanceStepTimerRef.current);
+      advanceStepTimerRef.current = null;
+    }
+
+    if (action === 'advance_to_recipients' && prevStep !== 'recipients') {
+      // Keep the assistant reply visible & audible for 2 seconds before switching to recipient selection
+      setDraft({ ...nextDraft, step: prevStep === 'chat' ? 'preview' : prevStep });
+      advanceStepTimerRef.current = window.setTimeout(() => {
+        advanceStepTimerRef.current = null;
+        withViewTransition(() => {
+          setDraft((curr) => (curr ? { ...curr, step: 'recipients' } : nextDraft));
+        });
+      }, 2000);
+      return;
+    }
+
+    if (nextDraft.step !== prevStep) {
+      withViewTransition(() => setDraft(nextDraft));
+    } else {
+      setDraft(nextDraft);
+    }
+  }
+
   async function handleSendChat(overrideMessage?: string) {
     if (!draft || aiPending) return;
     const text = (overrideMessage ?? composerText).trim();
@@ -565,12 +676,7 @@ export function CampaignWorkspacePage() {
         return;
       }
 
-      const stepChanged = res.draft.step !== draft.step;
-      if (stepChanged) {
-        withViewTransition(() => setDraft(res.draft));
-      } else {
-        setDraft(res.draft);
-      }
+      applyChatTurnDraft(res.draft, res.action, draft.step);
       latestRevisionRef.current = res.draft.canonicalRevision;
       setSaveState('saved');
     } catch (err) {
@@ -589,6 +695,515 @@ export function CampaignWorkspacePage() {
     } finally {
       setAiPending(false);
     }
+  }
+
+  function stopVoicePlayback() {
+    if (activeAudioRef.current) {
+      activeAudioRef.current.pause();
+      activeAudioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setPlayingMsgId(null);
+  }
+
+  function speakBrowserFallback(text: string, lang: 'en' | 'ta', messageId: string): boolean {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = lang === 'ta' ? 'ta-IN' : 'en-IN';
+      const voices = window.speechSynthesis.getVoices();
+      const matched =
+        lang === 'ta'
+          ? voices.find(
+              (v) =>
+                v.lang.toLowerCase().startsWith('ta') &&
+                /female|pallavi|kalpana|shruti|lekha|valluvar.*f|woman/i.test(v.name)
+            ) || voices.find((v) => v.lang.toLowerCase().startsWith('ta'))
+          : voices.find(
+              (v) =>
+                (v.lang.toLowerCase() === 'en-in' || v.lang.toLowerCase().startsWith('en')) &&
+                /female|heera|raveena|neerja|priya|veena|samantha|aria|jenny/i.test(v.name)
+            ) || voices.find((v) => v.lang.toLowerCase() === 'en-in' || v.lang.toLowerCase().startsWith('en'));
+      if (lang === 'ta') {
+        utterance.pitch = 1.05;
+      }
+      if (matched) utterance.voice = matched;
+      utterance.onend = () => setPlayingMsgId((curr) => (curr === messageId ? null : curr));
+      utterance.onerror = () => setPlayingMsgId((curr) => (curr === messageId ? null : curr));
+      setPlayingMsgId(messageId);
+      window.speechSynthesis.speak(utterance);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function playBase64Audio(
+    audioBase64: string,
+    mimeType: string,
+    messageId: string,
+    fallbackText?: string,
+    fallbackLang: 'en' | 'ta' = 'en'
+  ) {
+    stopVoicePlayback();
+    try {
+      const audio = new Audio(`data:${mimeType};base64,${audioBase64}`);
+      activeAudioRef.current = audio;
+      setPlayingMsgId(messageId);
+      audio.onended = () => setPlayingMsgId((curr) => (curr === messageId ? null : curr));
+      audio.onerror = () => {
+        setPlayingMsgId((curr) => (curr === messageId ? null : curr));
+        if (fallbackText) speakBrowserFallback(fallbackText, fallbackLang, messageId);
+      };
+      void audio.play().catch(() => {
+        setPlayingMsgId((curr) => (curr === messageId ? null : curr));
+        if (fallbackText) speakBrowserFallback(fallbackText, fallbackLang, messageId);
+      });
+    } catch {
+      setPlayingMsgId(null);
+    }
+  }
+
+  async function handleSendVoiceBlob(blob: Blob, recordedMime: string) {
+    if (!draft) return;
+    setRecordingState('processing');
+    setAiPending(true);
+    setErrorBanner('');
+    setVoiceStatusNote('');
+    const requestRevision = latestRevisionRef.current;
+
+    const optimisticUserMsg = {
+      id: `opt_voice_${Date.now()}`,
+      role: 'user' as const,
+      content: 'Transcribing your voice message…',
+      createdAt: new Date().toISOString(),
+      voiceMeta: { inputMode: 'voice' as const },
+    };
+    setDraft((prev) =>
+      prev ? { ...prev, chatMessages: [...prev.chatMessages, optimisticUserMsg] } : prev
+    );
+
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      const res = await apiFetch<{
+        action: 'draft' | 'question' | 'advance_to_recipients' | 'show_versions' | 'restore_version';
+        draft: CampaignDraft;
+        voice: {
+          transcript: string;
+          spokenLanguage: 'en' | 'ta';
+          spokenText: string;
+          sttProvider: string;
+          ttsProvider: 'sarvam' | 'verba' | 'gemini' | 'none';
+          ttsWarning?: string;
+          audioBase64: string | null;
+          mimeType: string | null;
+        };
+      }>(`/drafts/${draft.draftId}/voice`, {
+        method: 'POST',
+        body: JSON.stringify({
+          audioBase64,
+          mimeType: recordedMime || 'audio/webm',
+          languageMode: 'auto',
+          ttsProvider: 'auto',
+          voiceReplyEnabled: true,
+          clientRevision: requestRevision,
+        }),
+      });
+
+      if (latestRevisionRef.current > requestRevision && res.action !== 'show_versions' && res.action !== 'restore_version') {
+        return;
+      }
+
+      applyChatTurnDraft(res.draft, res.action, draft.step);
+      latestRevisionRef.current = res.draft.canonicalRevision;
+      setSaveState('saved');
+
+      const latestAssistant = [...res.draft.chatMessages].reverse().find((m) => m.role === 'assistant');
+      const replyId = latestAssistant?.id || `voice_reply_${Date.now()}`;
+
+      if (res.voice.audioBase64 && res.voice.mimeType) {
+        playBase64Audio(
+          res.voice.audioBase64,
+          res.voice.mimeType,
+          replyId,
+          res.voice.spokenText,
+          res.voice.spokenLanguage
+        );
+      } else if (res.voice.spokenText) {
+        const browserSpoke = speakBrowserFallback(res.voice.spokenText, res.voice.spokenLanguage, replyId);
+        setVoiceStatusNote(
+          res.voice.ttsWarning
+            ? `${browserSpoke ? 'Using browser speech fallback — ' : ''}${res.voice.ttsWarning}`
+            : browserSpoke
+              ? 'Using browser speech fallback.'
+              : 'Audio synthesis unavailable.'
+        );
+      }
+    } catch (err) {
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              chatMessages: prev.chatMessages.filter((m) => m.id !== optimisticUserMsg.id),
+            }
+          : prev
+      );
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to process voice message.');
+    } finally {
+      setAiPending(false);
+      setRecordingState('idle');
+    }
+  }
+
+  async function handleStartVoiceRecording(target: 'template' | 'recipient' = 'template') {
+    if (!draft || aiPending || recipientAiPending || recordingState !== 'idle') return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setErrorBanner('Microphone recording is not supported in this browser.');
+      return;
+    }
+
+    voiceTargetRef.current = target;
+    stopVoicePlayback();
+    setErrorBanner('');
+    setVoiceStatusNote('');
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+      const chosenMime = preferredTypes.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      mediaStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+      discardRecordingRef.current = false;
+      setRecordingSeconds(0);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        if (recordingTimerRef.current) {
+          window.clearInterval(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
+        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+
+        if (discardRecordingRef.current) {
+          audioChunksRef.current = [];
+          setRecordingState('idle');
+          return;
+        }
+
+        const outMime = recorder.mimeType || chosenMime || 'audio/webm';
+        const audioBlob = new Blob(audioChunksRef.current, { type: outMime });
+        audioChunksRef.current = [];
+        if (audioBlob.size < 250) {
+          setRecordingState('idle');
+          setErrorBanner('Recording was too short. Hold or speak for at least 1 second.');
+          return;
+        }
+        void (voiceTargetRef.current === 'recipient'
+          ? handleSendRecipientVoiceBlob(audioBlob, outMime)
+          : handleSendVoiceBlob(audioBlob, outMime));
+      };
+
+      recorder.start(250);
+      setRecordingState('recording');
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds((prev) => {
+          const next = prev + 1;
+          if (next >= 90) {
+            handleStopAndSendRecording();
+          }
+          return next;
+        });
+      }, 1000);
+    } catch (err) {
+      setRecordingState('idle');
+      setErrorBanner(
+        err instanceof Error && /permission|denied|notallowed/i.test(err.message)
+          ? 'Microphone access was blocked. Allow microphone permission and try again.'
+          : 'Unable to access your microphone.'
+      );
+    }
+  }
+
+  function handleStopAndSendRecording() {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      discardRecordingRef.current = false;
+      mediaRecorderRef.current.stop();
+    }
+  }
+
+  function handleCancelVoiceRecording() {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      discardRecordingRef.current = true;
+      mediaRecorderRef.current.stop();
+    } else {
+      setRecordingState('idle');
+    }
+  }
+
+  async function handleReplayMessageAudio(msgId: string, text: string, language?: 'en' | 'ta') {
+    if (playingMsgId === msgId) {
+      stopVoicePlayback();
+      return;
+    }
+    stopVoicePlayback();
+    const targetLang = language || (/[\u0B80-\u0BFF]/.test(text) ? 'ta' : 'en');
+    setVoiceStatusNote('');
+
+    try {
+      const res = await apiFetch<{
+        audioBase64: string | null;
+        mimeType: string | null;
+        providerUsed: 'sarvam' | 'verba' | 'gemini' | 'none';
+        voiceProfile?: string;
+        spokenText: string;
+        spokenLanguage?: 'en' | 'ta';
+        ttsWarning?: string;
+      }>('/voice/tts', {
+        method: 'POST',
+        body: JSON.stringify({
+          text,
+          language: targetLang,
+          ttsProvider: 'auto',
+        }),
+      });
+
+      const spokenLang = res.spokenLanguage || targetLang;
+      if (res.audioBase64 && res.mimeType) {
+        playBase64Audio(res.audioBase64, res.mimeType, msgId, text, spokenLang);
+      } else {
+        const spoke = speakBrowserFallback(text, spokenLang, msgId);
+        setVoiceStatusNote(
+          res.ttsWarning
+            ? `${spoke ? 'Browser voice fallback — ' : ''}${res.ttsWarning}`
+            : spoke
+              ? 'Browser voice fallback.'
+              : 'Speech synthesis unavailable.'
+        );
+      }
+    } catch (err) {
+      const spoke = speakBrowserFallback(text, targetLang, msgId);
+      if (!spoke) {
+        setErrorBanner(err instanceof Error ? err.message : 'Unable to play voice reply.');
+      }
+    }
+  }
+
+  function applyRecipientUiEffect(nextDraft: CampaignDraft, effect?: RecipientUiEffect) {
+    if (!effect || effect.type === 'none') return;
+    if (recipientActionTimerRef.current) {
+      window.clearTimeout(recipientActionTimerRef.current);
+      recipientActionTimerRef.current = null;
+    }
+    if (effect.type === 'filter_department') {
+      setSearch('');
+      setDesignations([]);
+      setDepartments([effect.department]);
+      return;
+    }
+    if (effect.type === 'clear_filters') {
+      setSearch('');
+      setDesignations([]);
+      setDepartments([]);
+      return;
+    }
+    if (effect.type === 'proceed_to_live_monitor') {
+      recipientActionTimerRef.current = window.setTimeout(async () => {
+        recipientActionTimerRef.current = null;
+        try {
+          setConfirming(true);
+          await apiFetch<{ run: ConfirmedRunView }>('/runs', {
+            method: 'POST',
+            body: JSON.stringify({
+              draftId: nextDraft.draftId,
+              sendMode: 'now',
+              confirmationIdempotencyKey: idempotencyKeyRef.current,
+            }),
+          });
+          navigate('/live');
+        } catch (err) {
+          setErrorBanner(err instanceof Error ? err.message : 'Unable to launch campaign.');
+        } finally {
+          setConfirming(false);
+        }
+      }, effect.delayMs || 2000);
+      return;
+    }
+    if (effect.type === 'proceed_to_schedule_review') {
+      setSendMode('schedule');
+      setSchedDate(effect.scheduledDate);
+      setSchedTime(effect.scheduledTime);
+      recipientActionTimerRef.current = window.setTimeout(() => {
+        recipientActionTimerRef.current = null;
+        void patchDraft({ step: 'review' });
+      }, effect.delayMs || 1500);
+    }
+  }
+
+  async function handleSendRecipientChat(overrideMessage?: string) {
+    if (!draft || recipientAiPending) return;
+    const text = (overrideMessage ?? recipientChatInput).trim();
+    if (!text) return;
+
+    setRecipientAiPending(true);
+    setErrorBanner('');
+    if (!overrideMessage) {
+      setRecipientChatInput('');
+    }
+
+    const optimisticUserMsg = {
+      id: `opt_r_${Date.now()}`,
+      role: 'user' as const,
+      content: text,
+      createdAt: new Date().toISOString(),
+    };
+    setDraft((prev) =>
+      prev
+        ? { ...prev, recipientChatMessages: [...(prev.recipientChatMessages || []), optimisticUserMsg] }
+        : prev
+    );
+
+    try {
+      const res = await apiFetch<{
+        draft: CampaignDraft;
+        uiEffect: RecipientUiEffect;
+      }>(`/drafts/${draft.draftId}/recipient-chat`, {
+        method: 'POST',
+        body: JSON.stringify({
+          message: text,
+          selectedEmployeeIds: draft.selectedEmployeeIds,
+          preferredLanguage: detectDraftConversationLanguage(draft),
+        }),
+      });
+      setDraft(res.draft);
+      latestRevisionRef.current = res.draft.canonicalRevision;
+      setSaveState('saved');
+      applyRecipientUiEffect(res.draft, res.uiEffect);
+    } catch (err) {
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              recipientChatMessages: (prev.recipientChatMessages || []).filter((m) => m.id !== optimisticUserMsg.id),
+            }
+          : prev
+      );
+      if (!overrideMessage) setRecipientChatInput(text);
+      setErrorBanner(err instanceof Error ? err.message : 'Recipient assistant request failed.');
+    } finally {
+      setRecipientAiPending(false);
+    }
+  }
+
+  async function handleSendRecipientVoiceBlob(blob: Blob, recordedMime: string) {
+    if (!draft) return;
+    setRecordingState('processing');
+    setRecipientAiPending(true);
+    setErrorBanner('');
+    setVoiceStatusNote('');
+
+    const optimisticUserMsg = {
+      id: `opt_rv_${Date.now()}`,
+      role: 'user' as const,
+      content: 'Transcribing your voice message…',
+      createdAt: new Date().toISOString(),
+      voiceMeta: { inputMode: 'voice' as const },
+    };
+    setDraft((prev) =>
+      prev
+        ? { ...prev, recipientChatMessages: [...(prev.recipientChatMessages || []), optimisticUserMsg] }
+        : prev
+    );
+
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      const res = await apiFetch<{
+        draft: CampaignDraft;
+        uiEffect: RecipientUiEffect;
+        voice: {
+          transcript: string;
+          spokenLanguage: 'en' | 'ta';
+          spokenText: string;
+          ttsProvider: 'sarvam' | 'verba' | 'gemini' | 'none';
+          ttsWarning?: string;
+          audioBase64: string | null;
+          mimeType: string | null;
+        };
+      }>(`/drafts/${draft.draftId}/recipient-voice`, {
+        method: 'POST',
+        body: JSON.stringify({
+          audioBase64,
+          mimeType: recordedMime || 'audio/webm',
+          languageMode: 'auto',
+          ttsProvider: 'auto',
+          voiceReplyEnabled: true,
+          selectedEmployeeIds: draft.selectedEmployeeIds,
+        }),
+      });
+
+      setDraft(res.draft);
+      latestRevisionRef.current = res.draft.canonicalRevision;
+      setSaveState('saved');
+
+      const latestAssistant = [...(res.draft.recipientChatMessages || [])].reverse().find((m) => m.role === 'assistant');
+      const replyId = latestAssistant?.id || `r_voice_reply_${Date.now()}`;
+
+      if (res.voice.audioBase64 && res.voice.mimeType) {
+        playBase64Audio(
+          res.voice.audioBase64,
+          res.voice.mimeType,
+          replyId,
+          res.voice.spokenText,
+          res.voice.spokenLanguage
+        );
+      } else if (res.voice.spokenText) {
+        const browserSpoke = speakBrowserFallback(res.voice.spokenText, res.voice.spokenLanguage, replyId);
+        setVoiceStatusNote(
+          res.voice.ttsWarning
+            ? `${browserSpoke ? 'Using browser speech fallback — ' : ''}${res.voice.ttsWarning}`
+            : browserSpoke
+              ? 'Using browser speech fallback.'
+              : 'Audio synthesis unavailable.'
+        );
+      }
+
+      applyRecipientUiEffect(res.draft, res.uiEffect);
+    } catch (err) {
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              recipientChatMessages: (prev.recipientChatMessages || []).filter((m) => m.id !== optimisticUserMsg.id),
+            }
+          : prev
+      );
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to process voice selection command.');
+    } finally {
+      setRecipientAiPending(false);
+      setRecordingState('idle');
+    }
+  }
+
+  function toggleCandidateEmployeeId(employeeId: string) {
+    if (!draft) return;
+    const exists = draft.selectedEmployeeIds.includes(employeeId);
+    const next = exists
+      ? draft.selectedEmployeeIds.filter((id) => id !== employeeId)
+      : [...draft.selectedEmployeeIds, employeeId];
+    updateSelectedIds(next);
   }
 
   async function handleSaveManualPreviewEdit(next: {
@@ -682,14 +1297,6 @@ export function CampaignWorkspacePage() {
   }
 
   const eligibleSelectedCount = audienceValidation?.audienceStats.eligibleCount ?? draft?.selectedEmployeeIds.length ?? 0;
-
-  const scheduleLabel = useMemo(() => {
-    if (sendMode === 'now') {
-      const count = audienceValidation?.audienceStats.uniqueDestinationCount ?? eligibleSelectedCount;
-      return `Send to ${count} recipients`;
-    }
-    return `Schedule for ${formatIstPreviewFromInputs(schedDate, schedTime)}`;
-  }, [sendMode, audienceValidation, eligibleSelectedCount, schedDate, schedTime]);
 
   async function handleConfirmRun() {
     if (!draft || confirming) return;
@@ -838,10 +1445,10 @@ export function CampaignWorkspacePage() {
             </button>
             <button
               type="button"
-              onClick={() => navigate(`/reports?campaignId=${encodeURIComponent(confirmedRun.campaignId)}`)}
+              onClick={() => navigate('/live')}
               className="btn-secondary h-11 px-5 text-[15px]"
             >
-              View live report
+              View live monitor
             </button>
             <button
               type="button"
@@ -1077,7 +1684,12 @@ export function CampaignWorkspacePage() {
         )}
 
         {draft.chatMessages.map((msg, idx) => (
-          <ChatRow key={msg.id} role={msg.role} userInitials={userInitials}>
+          <ChatRow
+            key={msg.id}
+            role={msg.role}
+            userInitials={userInitials}
+            voiceTag={msg.voiceMeta?.inputMode === 'voice' ? (msg.voiceMeta.spokenLanguage === 'ta' ? 'Tamil / Tanglish Voice' : 'Voice') : undefined}
+          >
             {msg.role === 'assistant' && msg.versionCards && msg.versionCards.length > 0 ? (
               <div className="space-y-3 w-full max-w-[min(100%,760px)]">
                 <Bubble role="assistant">{msg.content}</Bubble>
@@ -1114,7 +1726,9 @@ export function CampaignWorkspacePage() {
               </div>
             ) : msg.role === 'assistant' && idx === lastAssistantIdx && hasDraftMessage && draft.awaitingConfirmation ? (
               <>
-                <Bubble role="assistant">Your draft is ready.</Bubble>
+                <Bubble role="assistant">
+                  {msg.voiceMeta?.spokenLanguage === 'ta' ? 'உங்கள் வாட்ஸ்அப் டெம்ப்ளேட் தயார்.' : 'Your draft is ready.'}
+                </Bubble>
                 <div className="max-w-[min(100%,560px)] w-full">{draftCard}</div>
                 <AssistantReply content={msg.content} />
               </>
@@ -1122,6 +1736,33 @@ export function CampaignWorkspacePage() {
               msg.role === 'assistant'
                 ? <AssistantReply content={msg.content} />
                 : <Bubble role="user">{msg.content}</Bubble>
+            )}
+            {msg.role === 'assistant' && msg.content.trim() && (
+              <div className="flex items-center gap-2 pl-0.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleReplayMessageAudio(
+                      msg.id,
+                      msg.voiceMeta?.spokenText || msg.content,
+                      msg.voiceMeta?.spokenLanguage
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium text-[#355551] bg-[#EEF4F2] hover:bg-[#E2F0ED] border border-[#CDDDD9] transition-colors"
+                >
+                  {playingMsgId === msg.id ? (
+                    <>
+                      <Square className="w-3 h-3 fill-current text-[#B43838]" aria-hidden="true" />
+                      Stop voice
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3.5 h-3.5 text-[#074742]" aria-hidden="true" />
+                      Listen
+                    </>
+                  )}
+                </button>
+              </div>
             )}
           </ChatRow>
         ))}
@@ -1200,36 +1841,90 @@ export function CampaignWorkspacePage() {
         }}
         className="shrink-0 px-3 pb-3 pt-2 md:px-6 md:pb-5 border-t border-[#EBF0EB] bg-[#F7F8F5]/60"
       >
-        <div className="field flex items-end gap-2 pl-3.5 pr-1.5 py-1.5">
-          <Sparkles className="w-[18px] h-[18px] text-[#074742] mb-[10px] shrink-0" aria-hidden="true" />
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            aria-label="Describe your announcement or edit instruction"
-            value={composerText}
-            onChange={(e) => setComposerText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSendChat();
+        {recordingState === 'recording' ? (
+          <div className="field flex items-center justify-between gap-3 px-3.5 py-2 border-[#B43838]/40 bg-[#FDF0F0]/55">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#B43838] animate-pulse shrink-0" aria-hidden="true" />
+              <span className="text-[13.5px] font-medium text-[#7D2626] truncate">
+                Recording ({formatRecordingSeconds(recordingSeconds)}) — speak in Tamil or English…
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCancelVoiceRecording}
+                className="btn-secondary h-9 px-3 text-[12.5px]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleStopAndSendRecording}
+                className="btn-primary h-9 px-3.5 text-[12.5px] bg-[#B43838] hover:bg-[#962D2D]"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                Stop & Send
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="field flex items-end gap-2 pl-3.5 pr-1.5 py-1.5">
+            <Sparkles className="w-[18px] h-[18px] text-[#074742] mb-[10px] shrink-0" aria-hidden="true" />
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              aria-label="Describe your announcement or edit instruction"
+              value={composerText}
+              onChange={(e) => setComposerText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSendChat();
+                }
+              }}
+              placeholder={
+                recordingState === 'processing'
+                  ? 'Transcribing voice message…'
+                  : hasDraftMessage
+                    ? 'Refine message, speak Tamil/English, or reply OK…'
+                    : 'Type or tap mic — speak in Tamil or English…'
               }
-            }}
-            placeholder={
-              hasDraftMessage
-                ? 'Refine message or reply OK…'
-                : 'Describe your announcement…'
-            }
-            className="field-bare flex-1 min-w-0 bg-transparent resize-none py-2 text-[14.5px] leading-[21px] text-[#18251F] max-h-[160px]"
-          />
-          <button
-            type="submit"
-            aria-label="Send"
-            disabled={aiPending || !composerText.trim()}
-            className="btn-primary w-10 h-10 shrink-0 disabled:opacity-45"
-          >
-            <ArrowUp className="w-[18px] h-[18px]" aria-hidden="true" />
-          </button>
-        </div>
+              className="field-bare flex-1 min-w-0 bg-transparent resize-none py-2 text-[14.5px] leading-[21px] text-[#18251F] max-h-[160px]"
+            />
+            <button
+              type="button"
+              onClick={() => void handleStartVoiceRecording('template')}
+              disabled={aiPending || recordingState !== 'idle'}
+              aria-label="Speak voice message"
+              title="Speak in Tamil, Tanglish, or English"
+              className="btn-secondary w-10 h-10 p-0 shrink-0 rounded-xl border-[#CDDDD9] text-[#074742] hover:bg-[#E2F0ED] disabled:opacity-45"
+            >
+              <Mic className="w-[18px] h-[18px]" aria-hidden="true" />
+            </button>
+            <button
+              type="submit"
+              aria-label="Send"
+              disabled={aiPending || !composerText.trim()}
+              className="btn-primary w-10 h-10 shrink-0 disabled:opacity-45"
+            >
+              <ArrowUp className="w-[18px] h-[18px]" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {voiceStatusNote && (
+          <div className="mt-1.5 text-[11.5px] text-[#445C59] flex items-center justify-between gap-2 px-1">
+            <span className="truncate">{voiceStatusNote}</span>
+            <button
+              type="button"
+              onClick={() => setVoiceStatusNote('')}
+              className="text-[#56645C] hover:text-[#18251F] shrink-0"
+              aria-label="Dismiss voice notice"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {canContinue && (
           <div className="flex justify-end mt-3">
@@ -1239,7 +1934,7 @@ export function CampaignWorkspacePage() {
               disabled={advancingToRecipients}
               className="btn-primary h-[44px] px-5 text-[14px] w-full sm:w-auto disabled:opacity-60"
             >
-              {advancingToRecipients ? 'Submitting to Meta…' : 'Continue to recipients'}
+              {advancingToRecipients ? 'Continuing…' : 'Continue to recipients'}
               <ArrowRight className="w-[17px] h-[17px]" aria-hidden="true" />
             </button>
           </div>
@@ -1337,7 +2032,7 @@ export function CampaignWorkspacePage() {
                   disabled={advancingToRecipients}
                   className="lg:hidden btn-primary h-[44px] px-5 text-[14px] disabled:opacity-60"
                 >
-                  {advancingToRecipients ? 'Submitting to Meta…' : 'Continue to recipients'}
+                  {advancingToRecipients ? 'Continuing…' : 'Continue to recipients'}
                   <ArrowRight className="w-4 h-4" aria-hidden="true" />
                 </button>
               )}
@@ -1348,11 +2043,23 @@ export function CampaignWorkspacePage() {
     );
   }
 
+  const canEditTemplateBeforeApproval =
+    (draft.step === 'recipients' || draft.step === 'review') &&
+    !draft.isMessageLocked &&
+    !draft.providerTemplateName;
+
+  const isCompactRecipientView = draft.step === 'recipients' && recipientAiOpen;
+  const conversationLanguage = detectDraftConversationLanguage(draft);
+
   const messageColumn = (
     <div className="lg:sticky lg:top-[84px] panel-transition">
       <div className="hidden lg:block">
-        <PreviewStage message={message} className={workspaceHeight}>
-          {draft.step === 'recipients' && !draft.isMessageLocked && (
+        <PreviewStage
+          message={message}
+          phoneSize={isCompactRecipientView ? 'xs' : 'lg'}
+          className={isCompactRecipientView ? 'min-h-[500px]' : workspaceHeight}
+        >
+          {canEditTemplateBeforeApproval && (
             <button type="button" onClick={() => patchDraft({ step: 'preview' })} className="btn-secondary h-[44px] px-5 text-[14px]">
               <ArrowLeft className="w-4 h-4" aria-hidden="true" />
               Back to edit
@@ -1362,25 +2069,40 @@ export function CampaignWorkspacePage() {
       </div>
       <CompactMessage
         message={message}
-        onEdit={draft.step === 'recipients' && !draft.isMessageLocked ? () => patchDraft({ step: 'preview' }) : undefined}
+        onEdit={canEditTemplateBeforeApproval ? () => patchDraft({ step: 'preview' }) : undefined}
       />
     </div>
   );
 
-  // STEP 3: Recipient Selection (40% Phone Left, 60% Employee Picker Right)
+  // STEP 3: Recipient Selection (2-col default, or 3-col when Recipient AI panel is open)
   if (draft.step === 'recipients') {
     const selectedSet = new Set(draft.selectedEmployeeIds);
     const outsideCount = audienceValidation?.outsideFilterCount ?? 0;
+    const recipientMsgs = draft.recipientChatMessages || [];
+    const popupPromptText =
+      conversationLanguage === 'ta'
+        ? 'வணக்கம்! Recipient selection-க்கு நான் help பண்ணவா?'
+        : 'Can I help with recipient selection?';
+    const recipientGreeting =
+      conversationLanguage === 'ta'
+        ? 'வணக்கம்! Recipient selection-க்கு help பண்ணவா? ("Select all", "IT department except Shreya", அல்லது "Proceed" சொல்லுங்க)'
+        : 'Hi! Can I help with recipient selection? Ask me to select everyone, a department (e.g. "Select IT department except Shreya"), deselect someone, proceed, or schedule.';
 
     return (
       <div>
         {workspaceHeader}
         {metaApprovalBanner}
 
-        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-6 items-start">
+        <div
+          className={
+            recipientAiOpen
+              ? 'grid grid-cols-1 lg:grid-cols-[248px_minmax(0,1fr)_350px] xl:grid-cols-[264px_minmax(0,1.25fr)_380px] gap-4 items-start'
+              : 'grid grid-cols-1 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-6 items-start'
+          }
+        >
           {messageColumn}
 
-          <section aria-labelledby="recipients-title" className="ops-card flex flex-col">
+          <section aria-labelledby="recipients-title" className="ops-card flex flex-col min-w-0">
             <div className="p-5 md:p-6 space-y-4 border-b border-[#DCE3DD]">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <h2 id="recipients-title" className="section-title">
@@ -1507,18 +2229,19 @@ export function CampaignWorkspacePage() {
                     <th className="py-2.5 px-3 text-[13px] font-medium border-b border-[#DCE3DD]">Employee ID</th>
                     <th className="py-2.5 px-3 text-[13px] font-medium border-b border-[#DCE3DD]">Name</th>
                     <th className="py-2.5 px-3 text-[13px] font-medium border-b border-[#DCE3DD]">Department &amp; Designation</th>
+                    <th className="py-2.5 px-3 text-[13px] font-medium border-b border-[#DCE3DD]">Phone No.</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#EBF0EB] bg-white">
                   {loadingEmployees ? (
                     <tr>
-                      <td colSpan={5} className="py-10 text-center text-[#56645C]">
+                      <td colSpan={6} className="py-10 text-center text-[#56645C]">
                         Loading directory…
                       </td>
                     </tr>
                   ) : employees.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-10 text-center text-[#56645C]">
+                      <td colSpan={6} className="py-10 text-center text-[#56645C]">
                         No matching employees found.
                       </td>
                     </tr>
@@ -1550,6 +2273,9 @@ export function CampaignWorkspacePage() {
                           <td className="py-2.5 px-3 align-top">
                             <div className="text-[#18251F]">{emp.department}</div>
                             <div className="text-[12px] text-[#56645C]">{emp.designation}</div>
+                          </td>
+                          <td className="py-2.5 px-3 align-top tabular-nums text-[13px] text-[#18251F] whitespace-nowrap">
+                            {emp.whatsappNumber || emp.maskedNumber || '—'}
                           </td>
                         </tr>
                       );
@@ -1601,7 +2327,309 @@ export function CampaignWorkspacePage() {
               </button>
             </div>
           </section>
+
+          {recipientAiOpen && (
+            <section
+              aria-label="Recipient selection assistant"
+              className="ops-card flex flex-col overflow-hidden min-w-0 h-[560px] lg:h-[calc(100dvh-160px)] lg:sticky lg:top-[84px]"
+            >
+              <div className="shrink-0 px-4 py-3 border-b border-[#DCE3DD] bg-[#F7FAF9] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#094D47] via-[#063834] to-[#02211F] text-white flex items-center justify-center shrink-0">
+                    <Sparkles className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-semibold text-[#0F2321] truncate">Recipient assistant</div>
+                    <div className="text-[11.5px] text-[#56645C] truncate">
+                      {draft.selectedEmployeeIds.length} selected · Voice &amp; text
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRecipientAiOpen(false)}
+                  aria-label="Minimize recipient assistant"
+                  className="w-8 h-8 rounded-lg flex items-center justify-center text-[#56645C] hover:bg-[#E2F0ED] hover:text-[#074742] transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div
+                role="log"
+                aria-live="polite"
+                aria-relevant="additions"
+                className="flex-1 overflow-y-auto overscroll-contain px-3.5 py-4 space-y-3.5"
+              >
+                <ChatRow role="assistant" userInitials={userInitials}>
+                  <Bubble role="assistant">{recipientGreeting}</Bubble>
+                  {recipientMsgs.length === 0 && !recipientAiPending && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {(conversationLanguage === 'ta'
+                        ? [
+                            'Select all members',
+                            'IT department except Shreya',
+                            'Schedule this campaign',
+                          ]
+                        : [
+                            'Select all members',
+                            'Select IT department',
+                            'Schedule this campaign',
+                          ]
+                      ).map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          onClick={() => void handleSendRecipientChat(q)}
+                          className="text-[12px] px-2.5 py-1 rounded-full bg-white border border-[#CDDDD9] text-[#074742] hover:bg-[#E2F0ED] transition-colors"
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </ChatRow>
+
+                {recipientMsgs.map((msg) => (
+                  <ChatRow
+                    key={msg.id}
+                    role={msg.role}
+                    userInitials={userInitials}
+                    voiceTag={
+                      msg.voiceMeta?.inputMode === 'voice'
+                        ? msg.voiceMeta.spokenLanguage === 'ta'
+                          ? 'Tamil / Tanglish Voice'
+                          : 'Voice'
+                        : undefined
+                    }
+                  >
+                    {msg.role === 'assistant' ? (
+                      <div className="space-y-2 w-full">
+                        <AssistantReply content={msg.content} />
+                        {msg.candidateOptions && msg.candidateOptions.length > 0 && (
+                          <div className="space-y-1.5 pt-0.5 max-h-[220px] overflow-y-auto pr-0.5">
+                            {msg.candidateOptions.map((cand) => {
+                              const isChecked = selectedSet.has(cand.employeeId);
+                              return (
+                                <button
+                                  key={cand.employeeId}
+                                  type="button"
+                                  disabled={recipientAiPending}
+                                  onClick={() => {
+                                    if (msg.listMode === 'disambiguate') {
+                                      void handleSendRecipientChat(cand.employeeId);
+                                    } else {
+                                      toggleCandidateEmployeeId(cand.employeeId);
+                                    }
+                                  }}
+                                  className={`w-full text-left rounded-xl border px-3 py-2 text-[12.5px] transition-all flex items-center justify-between gap-2 ${
+                                    msg.listMode === 'department_list' && isChecked
+                                      ? 'border-[#074742] bg-[#E2F0ED]/70 text-[#0F2321]'
+                                      : 'border-[#CDDDD9] bg-white hover:border-[#074742] hover:bg-[#EEF4F2]'
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-semibold text-[#0F2321] truncate">
+                                      {cand.positionInDept ? `#${cand.positionInDept} · ` : ''}
+                                      {cand.name}
+                                    </div>
+                                    <div className="text-[11px] text-[#56645C] truncate tabular-nums">
+                                      {cand.employeeId} · {cand.designation} · {cand.maskedNumber}
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                                      msg.listMode === 'disambiguate'
+                                        ? 'bg-[#EEF4F2] text-[#074742]'
+                                        : isChecked
+                                          ? 'bg-[#074742] text-white'
+                                          : 'bg-[#EEF4F2] text-[#445C59]'
+                                    }`}
+                                  >
+                                    {msg.listMode === 'disambiguate'
+                                      ? msg.candidateAction === 'deselect'
+                                        ? 'Deselect'
+                                        : 'Select'
+                                      : isChecked
+                                        ? 'Selected'
+                                        : 'Add'}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        {msg.content.trim() && (
+                          <div className="flex items-center gap-2 pl-0.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleReplayMessageAudio(
+                                  msg.id,
+                                  msg.voiceMeta?.spokenText || msg.content,
+                                  msg.voiceMeta?.spokenLanguage
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium text-[#355551] bg-[#EEF4F2] hover:bg-[#E2F0ED] border border-[#CDDDD9] transition-colors"
+                            >
+                              {playingMsgId === msg.id ? (
+                                <>
+                                  <Square className="w-3 h-3 fill-current text-[#B43838]" aria-hidden="true" />
+                                  Stop voice
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 className="w-3.5 h-3.5 text-[#074742]" aria-hidden="true" />
+                                  Listen
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <Bubble role="user">{msg.content}</Bubble>
+                    )}
+                  </ChatRow>
+                ))}
+
+                {recipientAiPending && (
+                  <ChatRow role="assistant" userInitials={userInitials}>
+                    <Bubble role="assistant">
+                      <span className="inline-flex items-center gap-2">
+                        Updating selection
+                        <span className="inline-flex items-center gap-1" aria-label="Processing">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#074742] dot-1" />
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#074742] dot-2" />
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#074742] dot-3" />
+                        </span>
+                      </span>
+                    </Bubble>
+                  </ChatRow>
+                )}
+                <div ref={recipientChatEndRef} />
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSendRecipientChat();
+                }}
+                className="shrink-0 p-3 border-t border-[#EBF0EB] bg-[#F7F8F5]/80"
+              >
+                {recordingState === 'recording' && voiceTargetRef.current === 'recipient' ? (
+                  <div className="field flex items-center justify-between gap-2 px-3 py-2 border-[#B43838]/40 bg-[#FDF0F0]/55">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-2 h-2 rounded-full bg-[#B43838] animate-pulse shrink-0" aria-hidden="true" />
+                      <span className="text-[12.5px] font-medium text-[#7D2626] truncate">
+                        Recording ({formatRecordingSeconds(recordingSeconds)})…
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleCancelVoiceRecording}
+                        className="btn-secondary h-8 px-2.5 text-[12px]"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleStopAndSendRecording}
+                        className="btn-primary h-8 px-3 text-[12px] bg-[#B43838] hover:bg-[#962D2D]"
+                      >
+                        Send
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="field flex items-end gap-1.5 p-1.5">
+                    <textarea
+                      ref={recipientTextareaRef}
+                      rows={2}
+                      value={recipientChatInput}
+                      onChange={(e) => setRecipientChatInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSendRecipientChat();
+                        }
+                      }}
+                      placeholder="Select, remove, or proceed…"
+                      disabled={recipientAiPending || recordingState === 'processing'}
+                      className="flex-1 resize-none bg-transparent px-2.5 py-1.5 text-[13.5px] leading-[18px] text-[#0F2321] placeholder:text-[#56645C] focus:outline-none max-h-[100px] disabled:opacity-60"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleStartVoiceRecording('recipient')}
+                      disabled={recipientAiPending || recordingState !== 'idle'}
+                      aria-label="Speak recipient selection command"
+                      title="Speak in Tamil or English"
+                      className="w-9 h-9 rounded-[10px] border border-[#CDDDD9] bg-[#EEF4F2] text-[#074742] hover:bg-[#E2F0ED] flex items-center justify-center shrink-0 transition-colors disabled:opacity-45"
+                    >
+                      <Mic className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={!recipientChatInput.trim() || recipientAiPending || recordingState !== 'idle'}
+                      aria-label="Send recipient command"
+                      className="btn-primary w-9 h-9 p-0 shrink-0 rounded-[10px] disabled:opacity-35"
+                    >
+                      <ArrowUp className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+
+                {voiceStatusNote && (
+                  <div className="mt-1.5 text-[11px] text-[#445C59] flex items-center justify-between gap-2 px-1">
+                    <span className="truncate">{voiceStatusNote}</span>
+                    <button
+                      type="button"
+                      onClick={() => setVoiceStatusNote('')}
+                      className="text-[#56645C] hover:text-[#0F2321] shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+              </form>
+            </section>
+          )}
         </div>
+
+        {!recipientAiOpen && (
+          <div className="fixed bottom-5 right-5 z-40 flex flex-col items-end gap-2.5">
+            {!recipientPopupDismissed && (
+              <div className="relative max-w-[280px] rounded-2xl border border-[#A6CBC4] bg-white shadow-xl px-4 py-3 pr-8 text-[13px] leading-[18px] text-[#0F2321] anim-rise">
+                <button
+                  type="button"
+                  onClick={() => setRecipientPopupDismissed(true)}
+                  aria-label="Dismiss assistant tip"
+                  className="absolute top-2 right-2 w-5 h-5 rounded-full flex items-center justify-center text-[#56645C] hover:bg-[#EEF4F2] hover:text-[#0F2321]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRecipientAiOpen(true)}
+                  className="text-left font-medium text-[#074742] hover:underline"
+                >
+                  {popupPromptText}
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setRecipientAiOpen(true)}
+              aria-label="Open AI recipient selection assistant"
+              className="w-14 h-14 rounded-full bg-gradient-to-br from-[#094D47] via-[#063834] to-[#02211F] text-white shadow-[0_14px_30px_-8px_rgba(7,71,66,0.55)] hover:scale-105 active:scale-95 transition-transform flex items-center justify-center relative border border-white/20"
+            >
+              <MessageSquare className="w-6 h-6" aria-hidden="true" />
+              <span className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#5EEAD4] border-2 border-[#EEF4F2]" />
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -1732,7 +2760,9 @@ export function CampaignWorkspacePage() {
                   ? 'border-[#A6CBC4] bg-[#E2F0ED]/70'
                   : isTmplRejected
                     ? 'border-[#EBC7C7] bg-[#FDF0F0]'
-                    : 'border-[#E5C998] bg-[#FEF7EC]'
+                    : draft.providerTemplateName
+                      ? 'border-[#E5C998] bg-[#FEF7EC]'
+                      : 'border-[#CDDDD9] bg-[#F7FAF9]'
                 }`}
             >
               <div className="flex items-start gap-3">
@@ -1741,13 +2771,15 @@ export function CampaignWorkspacePage() {
                       ? 'bg-gradient-to-br from-[#094D47] to-[#032623] text-[#5EEAD4]'
                       : isTmplRejected
                         ? 'bg-white text-[#B43838] border border-[#EBC7C7]'
-                        : 'bg-white text-[#9A5B13] border border-[#E9CA92]'
+                        : draft.providerTemplateName
+                          ? 'bg-white text-[#9A5B13] border border-[#E9CA92]'
+                          : 'bg-[#E2F0ED] text-[#074742] border border-[#CDDDD9]'
                     }`}
                 >
                   {isTmplApproved ? (
                     <CheckCircle2 className="w-4.5 h-4.5" aria-hidden="true" />
                   ) : (
-                    <Clock className="w-4.5 h-4.5 animate-pulse" aria-hidden="true" />
+                    <Clock className={`w-4.5 h-4.5 ${draft.providerTemplateName ? 'animate-pulse' : ''}`} aria-hidden="true" />
                   )}
                 </span>
                 <div>
@@ -1756,14 +2788,18 @@ export function CampaignWorkspacePage() {
                       ? 'WhatsApp template approved by Meta — ready to send'
                       : isTmplRejected
                         ? 'Meta rejected this WhatsApp template'
-                        : 'Meta template review in progress — you can still start now'}
+                        : draft.providerTemplateName
+                          ? 'Meta template review in progress — you can still start now'
+                          : 'Ready to submit to Meta for approval'}
                   </div>
                   <div className="text-[12.5px] text-[#445C59] mt-0.5 tabular-nums">
                     {isTmplApproved
                       ? `Template ${draft.providerTemplateName || ''} is approved. Confirm recipient count and schedule to send.`
                       : isTmplRejected
                         ? draft.templateRejectionReason || 'Revise the message before submitting.'
-                        : 'Clicking send queues the campaign on the server now and automatically dispatches to selected recipients once Meta approves — even if you close Chrome.'}
+                        : draft.providerTemplateName
+                          ? 'Clicking start queues the campaign on the server now and automatically dispatches to selected recipients once Meta approves — even if you close Chrome.'
+                          : 'Your template will be submitted to Meta for WhatsApp approval when you click "Start the campaign" — use Back to edit if you want any changes first.'}
                   </div>
                 </div>
               </div>
@@ -1772,10 +2808,12 @@ export function CampaignWorkspacePage() {
                     ? 'bg-white text-[#074742] border-[#A6CBC4]'
                     : isTmplRejected
                       ? 'bg-white text-[#B43838] border-[#EBC7C7]'
-                      : 'bg-white text-[#9A5B13] border-[#E9CA92]'
+                      : draft.providerTemplateName
+                        ? 'bg-white text-[#9A5B13] border-[#E9CA92]'
+                        : 'bg-white text-[#074742] border-[#CDDDD9]'
                   }`}
               >
-                {isTmplApproved ? 'Approved' : isTmplRejected ? 'Rejected' : 'Pending Meta'}
+                {isTmplApproved ? 'Approved' : isTmplRejected ? 'Rejected' : draft.providerTemplateName ? 'Pending Meta' : 'Not submitted'}
               </span>
             </div>
 
@@ -1793,11 +2831,7 @@ export function CampaignWorkspacePage() {
               onClick={handleConfirmRun}
               className="btn-primary h-[44px] w-full sm:w-auto px-7 text-[14px] disabled:opacity-45"
             >
-              {confirming
-                ? 'Confirming…'
-                : isTmplPending && sendMode === 'now'
-                  ? `Start & send on Meta approval (${stats?.uniqueDestinationCount ?? draft.selectedEmployeeIds.length} ${(stats?.uniqueDestinationCount ?? draft.selectedEmployeeIds.length) === 1 ? 'recipient' : 'recipients'})`
-                  : scheduleLabel}
+              {confirming ? 'Starting campaign…' : 'Start the campaign'}
             </button>
           </div>
         </section>
@@ -1848,8 +2882,8 @@ function VersionHistory({
   onSelect: (versionNumber: number) => Promise<void>;
 }) {
   const pageSize = 3;
-  const lastPage = Math.ceil(versions.length / pageSize) - 1;
-  const [selectedPage, setSelectedPage] = useState(lastPage);
+  const lastPage = Math.max(0, Math.ceil(versions.length / pageSize) - 1);
+  const [selectedPage, setSelectedPage] = useState(0);
   const page = Math.min(selectedPage, lastPage);
   const pageVersions = versions.slice(page * pageSize, (page + 1) * pageSize);
 
@@ -1932,10 +2966,12 @@ function VersionHistory({
 function ChatRow({
   role,
   userInitials = 'AD',
+  voiceTag,
   children,
 }: {
   role: 'user' | 'assistant';
   userInitials?: string;
+  voiceTag?: string;
   children: ReactNode;
 }) {
   const isUser = role === 'user';
@@ -1944,7 +2980,15 @@ function ChatRow({
       {isUser ? (
         <>
           <div className="min-w-0 flex-1 flex flex-col items-end gap-1.5">
-            <span className="text-[11px] font-medium text-[#56645C] pr-0.5 select-none">You</span>
+            <span className="text-[11px] font-medium text-[#56645C] pr-0.5 select-none inline-flex items-center gap-1">
+              {voiceTag && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[#E2F0ED] text-[#074742] text-[10px] font-semibold">
+                  <Mic className="w-2.5 h-2.5" aria-hidden="true" />
+                  {voiceTag}
+                </span>
+              )}
+              You
+            </span>
             <span className="sr-only">You said:</span>
             {children}
           </div>

@@ -25,6 +25,63 @@ export interface PendingSpellingFix {
   summary: string;
 }
 
+export interface VoiceChatMeta {
+  inputMode?: 'voice' | 'text';
+  spokenLanguage?: 'en' | 'ta';
+  spokenText?: string;
+  sttProvider?: string;
+  ttsProvider?: 'sarvam' | 'verba' | 'gemini' | 'none';
+  voiceProfile?: string;
+  ttsWarning?: string;
+}
+
+export interface RecipientCandidateOption {
+  employeeId: string;
+  selectionNumber: number;
+  positionInDept?: number;
+  name: string;
+  department: string;
+  designation: string;
+  maskedNumber: string;
+  phoneLast4?: string;
+}
+
+export interface RecipientChatMessage {
+  id: string;
+  role: 'assistant' | 'user';
+  content: string;
+  createdAt: string;
+  candidateOptions?: RecipientCandidateOption[];
+  listMode?: 'disambiguate' | 'department_list';
+  candidateAction?: 'select' | 'deselect';
+  departmentName?: string;
+  voiceMeta?: VoiceChatMeta;
+}
+
+export interface RecipientPendingState {
+  disambiguation?: {
+    action: 'select' | 'deselect';
+    department?: string;
+    nameQuery: string;
+    candidates: Array<{
+      employeeId: string;
+      selectionNumber: number;
+      name: string;
+      department: string;
+      designation: string;
+      maskedNumber: string;
+      normalizedPhone: string;
+      whatsappNumber: string;
+    }>;
+  };
+  departmentFocus?: {
+    department: string;
+    requestedLimit?: number;
+  };
+  awaitingProceedConfirm?: boolean;
+  awaitingScheduleDateTime?: boolean;
+}
+
 export interface DraftChatMessage {
   id: string;
   role: 'assistant' | 'user';
@@ -32,6 +89,7 @@ export interface DraftChatMessage {
   createdAt: string;
   versionCards?: DraftVersionSnapshot[];
   spellingFixOffer?: PendingSpellingFix & { applied?: boolean };
+  voiceMeta?: VoiceChatMeta;
 }
 
 export interface ICampaignDraft extends Document {
@@ -63,6 +121,8 @@ export interface ICampaignDraft extends Document {
   templateApprovedAt?: Date;
   templateRejectionReason?: string;
   chatMessages: DraftChatMessage[];
+  recipientChatMessages?: RecipientChatMessage[];
+  recipientPendingState?: RecipientPendingState | null;
   selectedEmployeeIds: string[];
   sourceCampaignId?: string;
   sourceRunId?: string;
@@ -131,8 +191,23 @@ const CampaignDraftSchema = new Schema<ICampaignDraft>(
         createdAt: { type: String, required: true },
         versionCards: { type: Schema.Types.Mixed },
         spellingFixOffer: { type: Schema.Types.Mixed },
+        voiceMeta: { type: Schema.Types.Mixed },
       },
     ],
+    recipientChatMessages: [
+      {
+        id: { type: String, required: true },
+        role: { type: String, enum: ['assistant', 'user'], required: true },
+        content: { type: String, required: true },
+        createdAt: { type: String, required: true },
+        candidateOptions: { type: Schema.Types.Mixed },
+        listMode: { type: String, enum: ['disambiguate', 'department_list'] },
+        candidateAction: { type: String, enum: ['select', 'deselect'] },
+        departmentName: { type: String },
+        voiceMeta: { type: Schema.Types.Mixed },
+      },
+    ],
+    recipientPendingState: { type: Schema.Types.Mixed, default: null },
     selectedEmployeeIds: [{ type: String }],
     sourceCampaignId: { type: String },
     sourceRunId: { type: String },
