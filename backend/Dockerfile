@@ -20,6 +20,6 @@ COPY ["emp list", "/app/emp list"]
 
 RUN mkdir -p /app/backend/uploads/campaigns
 
-EXPOSE 2022
+EXPOSE 2006
 CMD ["node", "dist/server.js"]
 

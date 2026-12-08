@@ -1,4 +1,4 @@
-FROM rust:1.85-slim AS builder
+FROM rust:1.89-slim-bookworm AS builder
 WORKDIR /app/rust-dispatcher
 
 COPY rust-dispatcher/Cargo.toml rust-dispatcher/Cargo.lock* ./
