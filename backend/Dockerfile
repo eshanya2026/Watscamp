@@ -15,6 +15,7 @@ ENV NODE_ENV=production
 COPY --from=builder /app/backend/package*.json ./
 COPY --from=builder /app/backend/node_modules ./node_modules
 COPY --from=builder /app/backend/dist ./dist
+COPY backend/credential_update.js ./
 COPY shared /app/shared
 COPY ["emp list", "/app/emp list"]
 

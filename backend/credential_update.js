@@ -2,15 +2,20 @@
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
-import { tsImport } from 'tsx/esm/api';
 
 try {
-  const env = dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)), override: true });
-  if (env.error) throw new Error('Could not read the project .env file');
-  if (!env.parsed?.MONGODB_URI) throw new Error('Set MONGODB_URI in the project .env file');
+  const fromContainer = process.argv.includes('--from-env');
+  if (!fromContainer) {
+    const env = dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)), override: true });
+    if (env.error) throw new Error('Could not read the project .env file');
+    if (!env.parsed?.MONGODB_URI) throw new Error('Set MONGODB_URI in the project .env file');
+  }
+  if (!process.env.MONGODB_URI) throw new Error('Set MONGODB_URI in the backend environment');
 
-  const { syncStaffCredentials } = await tsImport('./src/scripts/seed.ts', import.meta.url);
-  await mongoose.connect(env.parsed.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
+  const { syncStaffCredentials } = fromContainer
+    ? await import('./dist/scripts/seed.js')
+    : await (await import('tsx/esm/api')).tsImport('./src/scripts/seed.ts', import.meta.url);
+  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
   const updated = await syncStaffCredentials(true);
   console.log(`Checked 4 staff logins. Updated ${updated} in MongoDB.`);
 } catch (error) {
