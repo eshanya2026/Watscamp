@@ -120,9 +120,59 @@ async function loadMasterEmployees(): Promise<RawEmployeeRow[]> {
   return rows;
 }
 
+const staffAccounts = [
+  { key: 'SUPER_ADMIN', userId: 'u-1', name: 'Super Admin', role: 'Super Admin' },
+  { key: 'HR', userId: 'u-hr', name: 'Hospital HR Head', role: 'HR' },
+  { key: 'MS', userId: 'u-ms', name: 'Dr. S. Kumar (Medical Superintendent)', role: 'MS' },
+  { key: 'MD', userId: 'u-md', name: 'Dr. T. Ramesh (Managing Director)', role: 'MD' },
+] as const;
+
+function configuredStaffAccounts() {
+  const accounts = staffAccounts.map(({ key, ...account }) => {
+    const email = process.env[`${key}_EMAIL`]?.trim().toLowerCase();
+    const password = process.env[`${key}_PASSWORD`];
+    if (!email || !password) {
+      throw new Error(`Configure ${key}_EMAIL and ${key}_PASSWORD in .env`);
+    }
+    return { ...account, email, password };
+  });
+  if (new Set(accounts.map(account => account.email)).size !== accounts.length) {
+    throw new Error('Staff login email addresses must be distinct');
+  }
+  return accounts;
+}
+
+export async function syncStaffCredentials(requireAll = false) {
+  if (!requireAll && !staffAccounts.some(({ key }) => process.env[`${key}_PASSWORD`])) return;
+  const accounts = configuredStaffAccounts();
+  const users = await UserModel.find({ userId: { $in: accounts.map(account => account.userId) } });
+  if (requireAll) {
+    const unavailable = accounts.filter(account => !users.some(user => user.userId === account.userId && user.active));
+    if (unavailable.length) {
+      throw new Error(`Missing or inactive staff accounts: ${unavailable.map(account => account.role).join(', ')}`);
+    }
+  }
+
+  let updated = 0;
+  for (const { userId, email, password } of accounts) {
+    const user = users.find(candidate => candidate.userId === userId);
+    if (!user) continue;
+    user.email = email;
+    if (!(await bcrypt.compare(password, user.passwordHash))) {
+      user.passwordHash = await bcrypt.hash(password, 10);
+    }
+    if (user.isModified()) {
+      await user.save();
+      updated++;
+    }
+  }
+  return updated;
+}
+
 export async function runSeed(options: { resetExisting?: boolean } = {}): Promise<void> {
   const reset = options.resetExisting !== false;
 
+  const accounts = configuredStaffAccounts();
   if (reset) {
     await Promise.all([
       UserModel.deleteMany({}),
@@ -140,43 +190,13 @@ export async function runSeed(options: { resetExisting?: boolean } = {}): Promis
   }
 
   // 1. Seed Administrator Accounts
-  const passwordHash = await bcrypt.hash('mapims2026', 10);
-  const existingUsers = await UserModel.countDocuments();
-  if (existingUsers === 0) {
-    await UserModel.insertMany([
-      {
-        userId: 'u-1',
-        name: 'Super Admin',
-        email: 'superadmin@mapims.org',
-        passwordHash,
-        role: 'Super Admin',
-        active: true,
-      },
-      {
-        userId: 'u-hr',
-        name: 'Hospital HR Head',
-        email: 'hr@mapims.org',
-        passwordHash,
-        role: 'HR',
-        active: true,
-      },
-      {
-        userId: 'u-ms',
-        name: 'Dr. S. Kumar (Medical Superintendent)',
-        email: 'ms@mapims.org',
-        passwordHash,
-        role: 'MS',
-        active: true,
-      },
-      {
-        userId: 'u-md',
-        name: 'Dr. T. Ramesh (Managing Director)',
-        email: 'md@mapims.org',
-        passwordHash,
-        role: 'MD',
-        active: true,
-      },
-    ]);
+  if (await UserModel.countDocuments() === 0) {
+    const users = await Promise.all(accounts.map(async ({ password, ...account }) => ({
+      ...account,
+      passwordHash: await bcrypt.hash(password, 10),
+      active: true,
+    })));
+    await UserModel.insertMany(users);
   }
 
   // 2. Seed Original Employee Directory from Excel Master

@@ -8,7 +8,7 @@ import { ENV } from './config/env.js';
 import { connectDatabase } from './config/db.js';
 import apiRoutes from './routes/apiRoutes.js';
 import { UserModel } from './models/User.js';
-import { runSeed } from './scripts/seed.js';
+import { runSeed, syncStaffCredentials } from './scripts/seed.js';
 
 export function createApp() {
   const app = express();
@@ -49,6 +49,8 @@ async function start() {
   if (existingUsers === 0 && ENV.DEMO_MODE) {
     console.log('[Startup] Empty database detected in demo mode — seeding initial dataset...');
     await runSeed({ resetExisting: false });
+  } else {
+    await syncStaffCredentials();
   }
 
   const app = createApp();

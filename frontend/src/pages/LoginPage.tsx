@@ -3,19 +3,13 @@ import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import './login.css';
 
-const QUICK_ROLES = [
-  { label: 'Super Admin', email: 'superadmin@mapims.org', pass: 'mapims2026' },
-  { label: 'HR Head', email: 'hr@mapims.org', pass: 'mapims2026' },
-  { label: 'MS Office', email: 'ms@mapims.org', pass: 'mapims2026' },
-];
-
 export function LoginPage() {
   const { user, login } = useAuth();
   const navigate = useNavigate();
   const background = useRef<HTMLDivElement>(null);
 
-  const [email, setEmail] = useState('superadmin@mapims.org');
-  const [password, setPassword] = useState('mapims2026');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [remember, setRemember] = useState(true);
   const [showHelp, setShowHelp] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -212,23 +206,6 @@ export function LoginPage() {
                       </button>
                   </form>
 
-                  <div className="divider">
-                      <span>Quick Access</span>
-                  </div>
-
-                  <div className="quick-roles">
-                      <div className="quick-roles-label">Select a seeded staff role</div>
-                      <div className="role-buttons">
-                          {QUICK_ROLES.map((role, index) => (
-                              <button key={role.email} type="button"
-                                className={email.trim().toLowerCase() === role.email ? 'role-btn active' : 'role-btn'}
-                                onClick={() => { setEmail(role.email); setPassword(role.pass); }}>
-                                  <span className="role-emoji" aria-hidden="true">{['👑', '👔', '📁'][index]}</span>
-                                  {role.label}
-                              </button>
-                          ))}
-                      </div>
-                  </div>
               </div>
           </div>
       </div>

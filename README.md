@@ -26,6 +26,8 @@ In Demo Mode (`DEMO_MODE=true`, `WATI_MODE=demo`), the entire workflow runs loca
    ```
    *(Default `.env.example` keeps `DEMO_MODE=true` and `WATI_MODE=demo`. To point at Docker MongoDB below, set `MONGODB_URI=mongodb://127.0.0.1:27027/mapims_watscamp`.)*
 
+   Set a password for each of the four staff accounts in the root `.env` before starting the backend. The backend applies email and password changes to existing staff accounts at startup. With Docker Compose, recreate the backend container to reload the file.
+
 2. **Start MongoDB**:
    ```bash
    docker compose up -d
@@ -52,7 +54,7 @@ In Demo Mode (`DEMO_MODE=true`, `WATI_MODE=demo`), the entire workflow runs loca
      ```
 
 5. **Sign in**:
-   Open `http://localhost:5173`. In Demo Mode, use the quick-fill button (`superadmin@mapims.org` / `mapims2026`).
+   Open `http://localhost:5173`. Sign in with one of the four staff accounts configured in `.env`.
 
 ## Running Tests
 
