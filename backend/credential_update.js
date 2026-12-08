@@ -16,11 +16,14 @@ try {
     ? await import('./dist/scripts/seed.js')
     : await (await import('tsx/esm/api')).tsImport('./src/scripts/seed.ts', import.meta.url);
   await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
-  const updated = await syncStaffCredentials(true);
-  console.log(`Checked 4 staff logins. Updated ${updated} in MongoDB.`);
+  const { created, updated } = await syncStaffCredentials({
+    requireAll: true,
+    createMissing: process.argv.includes('--create-missing'),
+  });
+  console.log(`Checked 4 staff logins. Created ${created}, updated ${updated} in MongoDB.`);
 } catch (error) {
   // Database driver errors can include connection details.
-  const message = /^(Configure |Set |Could not read |Staff login |Missing or inactive )/.test(error.message)
+  const message = /^(Configure |Set |Could not read |Staff login )/.test(error.message)
     ? error.message
     : error.code === 11000
       ? 'A configured email already belongs to another account.'

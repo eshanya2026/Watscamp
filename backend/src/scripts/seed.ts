@@ -142,22 +142,43 @@ function configuredStaffAccounts() {
   return accounts;
 }
 
-export async function syncStaffCredentials(requireAll = false) {
-  if (!requireAll && !staffAccounts.some(({ key }) => process.env[`${key}_PASSWORD`])) return;
+export async function syncStaffCredentials(options: { requireAll?: boolean; createMissing?: boolean } = {}) {
+  const { requireAll, createMissing } = options;
+  if (!requireAll && !createMissing && !staffAccounts.some(({ key }) => process.env[`${key}_PASSWORD`])) return;
   const accounts = configuredStaffAccounts();
-  const users = await UserModel.find({ userId: { $in: accounts.map(account => account.userId) } });
-  if (requireAll) {
-    const unavailable = accounts.filter(account => !users.some(user => user.userId === account.userId && user.active));
-    if (unavailable.length) {
-      throw new Error(`Missing or inactive staff accounts: ${unavailable.map(account => account.role).join(', ')}`);
+  const users = await UserModel.find({ $or: [
+    { userId: { $in: accounts.map(account => account.userId) } },
+    { email: { $in: accounts.map(account => account.email) } },
+  ] });
+
+  const issues: string[] = [];
+  for (const account of accounts) {
+    const user = users.find(candidate => candidate.userId === account.userId);
+    if (users.some(candidate => candidate.email === account.email && candidate.userId !== account.userId)) {
+      issues.push(`${account.role}: email already belongs to another account`);
+    } else if (user && user.role !== account.role) {
+      issues.push(`${account.role}: stored role differs`);
+    } else if (user && !user.active && (requireAll || createMissing)) {
+      issues.push(`${account.role}: inactive`);
+    } else if (!user && requireAll && !createMissing) {
+      issues.push(`${account.role}: missing`);
     }
   }
+  if (issues.length) throw new Error(`Staff login check failed: ${issues.join('; ')}`);
 
+  let created = 0;
   let updated = 0;
-  for (const { userId, email, password } of accounts) {
-    const user = users.find(candidate => candidate.userId === userId);
-    if (!user) continue;
-    user.email = email;
+  for (const { password, ...account } of accounts) {
+    const user = users.find(candidate => candidate.userId === account.userId);
+    if (!user) {
+      if (createMissing) {
+        await UserModel.create({ ...account, active: true, passwordHash: await bcrypt.hash(password, 10) });
+        created++;
+      }
+      continue;
+    }
+    if (!user.active) continue;
+    user.email = account.email;
     if (!(await bcrypt.compare(password, user.passwordHash))) {
       user.passwordHash = await bcrypt.hash(password, 10);
     }
@@ -166,7 +187,7 @@ export async function syncStaffCredentials(requireAll = false) {
       updated++;
     }
   }
-  return updated;
+  return { created, updated };
 }
 
 export async function runSeed(options: { resetExisting?: boolean } = {}): Promise<void> {
