@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
@@ -24,6 +26,13 @@ import {
 } from '../services/ai/aiService.js';
 import { applyMessageFormatting } from '../services/ai/messageFormatting.js';
 import {
+  analyzeUploadedMediaForCampaign,
+  classifyMediaKind,
+  detectUrlUtilityRisk,
+  extractUrlsFromText,
+  isDirectMediaUrl,
+} from '../services/ai/mediaAnalysisService.js';
+import {
   processRecipientAssistantCommand,
   translateTamilToEnglishRecipientCommand,
 } from '../services/ai/recipientAssistantService.js';
@@ -33,6 +42,7 @@ import { answerReportQuestion } from '../services/reporting/reportQaService.js';
 import {
   buildMatchedSpokenReply,
   detectSpokenLanguage,
+  resolveStickyConversationLanguage,
   resolveVoiceProfile,
   synthesizeVoiceReply,
   transcribeVoiceCommand,
@@ -160,6 +170,7 @@ async function syncOrSubmitDraftTemplate(draft: ICampaignDraft): Promise<void> {
       footer: draft.footer,
       templateMode: draft.templateMode,
       fixedTemplateName: draft.fixedTemplateName,
+      mediaAttachment: draft.mediaAttachment || null,
       demoSimulatePending: WatiAdapter.isDemoMode(),
       demoApprovalDelayMs: WatiAdapter.isDemoMode() ? 2500 : undefined,
     });
@@ -259,6 +270,30 @@ function parseListParam(val: unknown): string[] {
     .filter(Boolean);
 }
 
+function formatEmployeeDirectoryRow(e: any) {
+  const eligible = e.active && e.consentStatus === 'Opted-In' && e.isValidNumber;
+  let eligibilityLabel = 'Eligible';
+  if (!e.active) eligibilityLabel = 'Inactive';
+  else if (e.consentStatus !== 'Opted-In') eligibilityLabel = e.consentStatus;
+  else if (!e.isValidNumber) eligibilityLabel = 'Invalid number';
+
+  return {
+    employeeId: e.employeeId,
+    selectionNumber: e.selectionNumber,
+    name: e.name,
+    department: e.department,
+    designation: e.designation,
+    staffType: e.staffType,
+    whatsappNumber: e.whatsappNumber,
+    maskedNumber: e.maskedNumber,
+    active: e.active,
+    consentStatus: e.consentStatus,
+    isValidNumber: e.isValidNumber,
+    eligible,
+    eligibilityLabel,
+  };
+}
+
 router.get('/employees', authenticate, async (req: AuthRequest, res: Response) => {
   const search = req.query.search ? String(req.query.search) : '';
   const departments = parseListParam(req.query.departments);
@@ -280,33 +315,77 @@ router.get('/employees', authenticate, async (req: AuthRequest, res: Response) =
     EmployeeModel.countDocuments({}),
   ]);
 
-  const formatted = items.map((e) => {
-    const eligible = e.active && e.consentStatus === 'Opted-In' && e.isValidNumber;
-    let eligibilityLabel = 'Eligible';
-    if (!e.active) eligibilityLabel = 'Inactive';
-    else if (e.consentStatus !== 'Opted-In') eligibilityLabel = e.consentStatus;
-    else if (!e.isValidNumber) eligibilityLabel = 'Invalid number';
-
-    return {
-      employeeId: e.employeeId,
-      selectionNumber: e.selectionNumber,
-      name: e.name,
-      department: e.department,
-      designation: e.designation,
-      staffType: e.staffType,
-      whatsappNumber: e.whatsappNumber,
-      maskedNumber: e.maskedNumber,
-      active: e.active,
-      consentStatus: e.consentStatus,
-      isValidNumber: e.isValidNumber,
-      eligible,
-      eligibilityLabel,
-    };
+  res.json({
+    success: true,
+    items: items.map(formatEmployeeDirectoryRow),
+    pagination: {
+      page,
+      pageSize,
+      totalMatching,
+      totalPages: Math.max(1, Math.ceil(totalMatching / pageSize)),
+      totalDirectoryCount,
+    },
+    facets: {
+      departments: allDepartments.sort(),
+      designations: allDesignations.sort(),
+    },
   });
+});
+
+router.post('/employees/by-ids', authenticate, async (req: AuthRequest, res: Response) => {
+  const {
+    employeeIds = [],
+    search = '',
+    departments = [],
+    designations = [],
+    page: rawPage = 1,
+    pageSize: rawPageSize = 50,
+  } = req.body as {
+    employeeIds?: string[];
+    search?: string;
+    departments?: string[];
+    designations?: string[];
+    page?: number;
+    pageSize?: number;
+  };
+
+  const cleanIds = Array.from(new Set((Array.isArray(employeeIds) ? employeeIds : []).map((id) => String(id).trim()).filter(Boolean)));
+  const page = Math.max(1, Number(rawPage || 1));
+  const pageSize = Math.min(200, Math.max(10, Number(rawPageSize || 50)));
+
+  if (cleanIds.length === 0) {
+    const [allDepartments, allDesignations, totalDirectoryCount] = await Promise.all([
+      EmployeeModel.distinct('department'),
+      EmployeeModel.distinct('designation'),
+      EmployeeModel.countDocuments({}),
+    ]);
+    res.json({
+      success: true,
+      items: [],
+      pagination: { page: 1, pageSize, totalMatching: 0, totalPages: 1, totalDirectoryCount },
+      facets: { departments: allDepartments.sort(), designations: allDesignations.sort() },
+    });
+    return;
+  }
+
+  const baseFilter = buildEmployeeFilterQuery({ search, departments, designations });
+  const filterQuery = { ...baseFilter, employeeId: { $in: cleanIds } };
+
+  const [items, totalMatching, allDepartments, allDesignations, totalDirectoryCount] = await Promise.all([
+    EmployeeModel.find(filterQuery)
+      .sort({ selectionNumber: 1 })
+      .skip((page - 1) * pageSize)
+      .limit(pageSize)
+      .lean(),
+    EmployeeModel.countDocuments(filterQuery),
+    EmployeeModel.distinct('department'),
+    EmployeeModel.distinct('designation'),
+    EmployeeModel.countDocuments({}),
+  ]);
 
   res.json({
     success: true,
-    items: formatted,
+    items: items.map(formatEmployeeDirectoryRow),
     pagination: {
       page,
       pageSize,
@@ -1397,6 +1476,110 @@ async function processDraftChatTurn(params: {
     }
   }
 
+  // Handle direct online media URL pasted in chat (e.g., https://.../circular.pdf or .jpg)
+  const chatUrls = extractUrlsFromText(cleanMsg);
+  const directMediaUrl = chatUrls.find((u) => isDirectMediaUrl(u));
+  if (directMediaUrl) {
+    try {
+      const fetchRes = await fetch(directMediaUrl, { signal: AbortSignal.timeout(12_000) });
+      if (fetchRes.ok) {
+        const arrBuf = await fetchRes.arrayBuffer();
+        const buf = Buffer.from(arrBuf);
+        if (buf.length > 0 && buf.length <= 18 * 1024 * 1024) {
+          const urlPathName = decodeURIComponent(new URL(directMediaUrl).pathname.split('/').pop() || 'online-file');
+          const mimeType = fetchRes.headers.get('content-type')?.split(';')[0] || '';
+          const analysis = await analyzeUploadedMediaForCampaign({
+            fileName: urlPathName,
+            mimeType,
+            buffer: buf,
+            campaignTitle: draft.title,
+            campaignHeading: draft.heading,
+            campaignBody: draft.body,
+          });
+          const userMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+          const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+
+          if (analysis.isRelated) {
+            draft.mediaAttachment = {
+              kind: analysis.kind,
+              fileName: urlPathName,
+              mimeType: mimeType || 'application/octet-stream',
+              sizeBytes: buf.length,
+              url: directMediaUrl,
+              source: 'url',
+              summary: analysis.summary,
+              isRelated: true,
+              relevanceNote: analysis.relevanceNote,
+            };
+            draft.pendingMediaReview = null;
+            draft.canonicalRevision += 1;
+            draft.step = 'preview';
+            draft.awaitingConfirmation = true;
+            clearDraftTemplateApproval(draft);
+            const assistantContent = `I checked your online ${analysis.kind} (${urlPathName}): ${analysis.summary} It matches your campaign, so I’ve attached it to your WATI Utility template preview. Shall we proceed or edit further?`;
+            draft.chatMessages.push(
+              { id: userMsgId, role: 'user', content: userDisplay, createdAt: new Date().toISOString() },
+              { id: assistantMsgId, role: 'assistant', content: assistantContent, createdAt: new Date().toISOString() }
+            );
+            draft.updatedBy = { userId: user.userId, name: user.name, email: user.email };
+            await draft.save();
+            return {
+              status: 200,
+              savedDraft: draft,
+              action: 'draft',
+              assistantMessage: assistantContent,
+              userMsgId,
+              assistantMsgId,
+              payload: { success: true, action: 'draft', providerUsed: 'demo', isDemoResponse: false, draft },
+            };
+          } else {
+            draft.pendingMediaReview = {
+              kind: analysis.kind,
+              fileName: urlPathName,
+              mimeType: mimeType || 'application/octet-stream',
+              sizeBytes: buf.length,
+              url: directMediaUrl,
+              source: 'url',
+              summary: analysis.summary,
+              isRelated: false,
+              relevanceNote: analysis.relevanceNote,
+            };
+            const assistantContent = `Are you sure this is the right file? "${urlPathName}" appears to be: ${analysis.summary} (${analysis.relevanceNote}). Should I attach it anyway or would you like to use a different file?`;
+            draft.chatMessages.push(
+              { id: userMsgId, role: 'user', content: userDisplay, createdAt: new Date().toISOString() },
+              {
+                id: assistantMsgId,
+                role: 'assistant',
+                content: assistantContent,
+                createdAt: new Date().toISOString(),
+                mediaReviewOffer: {
+                  fileName: urlPathName,
+                  kind: analysis.kind,
+                  summary: analysis.summary,
+                  isRelated: false,
+                  relevanceNote: analysis.relevanceNote,
+                },
+              }
+            );
+            draft.updatedBy = { userId: user.userId, name: user.name, email: user.email };
+            await draft.save();
+            return {
+              status: 200,
+              savedDraft: draft,
+              action: 'question',
+              assistantMessage: assistantContent,
+              userMsgId,
+              assistantMsgId,
+              payload: { success: true, action: 'question', providerUsed: 'demo', isDemoResponse: false, draft },
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through to standard AI chat if remote file cannot be fetched
+    }
+  }
+
   let aiResult;
   try {
     aiResult = await draftOrReviseCampaignWithAi({
@@ -1454,6 +1637,14 @@ async function processDraftChatTurn(params: {
 
   latestDraft.pendingSpellingFix = null;
 
+  if (
+    !latestDraft.mediaAttachment &&
+    /\b(?:pdf|image|photo|picture|pic|poster|flyer|video|clip|file|document|doc|attachment|attach|upload)\b/i.test(cleanMsg) &&
+    !/\b(?:without|no\s+file|skip\s+file|remove\s+file)\b/i.test(cleanMsg)
+  ) {
+    latestDraft.pendingMediaReminder = true;
+  }
+
   if ((!latestDraft.draftVersions || latestDraft.draftVersions.length === 0) && (latestDraft.heading || latestDraft.body)) {
     recordDraftVersion(latestDraft, 'ai_create', 'Initial template');
   }
@@ -1470,14 +1661,27 @@ async function processDraftChatTurn(params: {
   let finalAssistantMessage = aiResult.assistantMessage;
 
   if (aiResult.action === 'advance_to_recipients') {
-    latestDraft.chatMessages.push(userChatMsg, {
-      id: assistantMsgId,
-      role: 'assistant' as const,
-      content: finalAssistantMessage,
-      createdAt: new Date().toISOString(),
-    });
-    latestDraft.step = 'recipients';
-    latestDraft.awaitingConfirmation = false;
+    if (latestDraft.pendingMediaReminder && !latestDraft.mediaAttachment) {
+      finalAssistantMessage =
+        'Before we move to recipients — earlier you mentioned attaching a file/PDF/image, and none is attached yet! Would you like to upload it now, or continue without a file?';
+      latestDraft.awaitingConfirmation = false;
+      latestDraft.chatMessages.push(userChatMsg, {
+        id: assistantMsgId,
+        role: 'assistant' as const,
+        content: finalAssistantMessage,
+        createdAt: new Date().toISOString(),
+        mediaReminderOffer: {},
+      });
+    } else {
+      latestDraft.chatMessages.push(userChatMsg, {
+        id: assistantMsgId,
+        role: 'assistant' as const,
+        content: finalAssistantMessage,
+        createdAt: new Date().toISOString(),
+      });
+      latestDraft.step = 'recipients';
+      latestDraft.awaitingConfirmation = false;
+    }
   } else if (aiResult.action === 'show_versions') {
     const cards = [...(latestDraft.draftVersions || [])];
     finalAssistantMessage =
@@ -1554,7 +1758,6 @@ async function processDraftChatTurn(params: {
     latestDraft.body = aiResult.body;
     latestDraft.footer = aiResult.footer;
     latestDraft.step = 'preview';
-    latestDraft.awaitingConfirmation = true;
     latestDraft.canonicalRevision += 1;
     clearDraftTemplateApproval(latestDraft);
     recordDraftVersion(latestDraft, isInitial ? 'ai_create' : 'ai_edit', isInitial ? 'Initial AI draft' : cleanMsg.slice(0, 80));
@@ -1562,11 +1765,58 @@ async function processDraftChatTurn(params: {
       { campaignId: latestDraft.campaignId },
       { $set: { title: latestDraft.title } }
     );
+
+    const urlRisk = detectUrlUtilityRisk(`${latestDraft.heading}\n${latestDraft.body}`);
+    if (urlRisk.hasRiskyUrl) {
+      const cleanedBody = latestDraft.body
+        .replace(/\b(?:visit|click|open|check|see|at)\s+(?:https?:\/\/|www\.)[^\s]+/gi, 'contact the hospital coordinator office')
+        .replace(/\b(?:https?:\/\/|www\.)[^\s]+/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      latestDraft.pendingUrlWarning = {
+        urls: urlRisk.urls,
+        reason: urlRisk.reason,
+        adjustedSuggestion: {
+          body: cleanedBody,
+          summary: 'Removed external link so Meta classifies as 100% Utility',
+        },
+      };
+      latestDraft.awaitingConfirmation = false;
+      finalAssistantMessage = `⚠️ Heads up: This campaign has a URL/link (${urlRisk.urls.join(', ')}). ${urlRisk.reason} Do you want to proceed with the link, or should I adjust the template for 100% Utility delivery so Meta won’t block it?`;
+      latestDraft.chatMessages.push(userChatMsg, {
+        id: assistantMsgId,
+        role: 'assistant' as const,
+        content: finalAssistantMessage,
+        createdAt: new Date().toISOString(),
+        urlWarningOffer: {
+          urls: urlRisk.urls,
+          reason: urlRisk.reason,
+        },
+      });
+    } else {
+      latestDraft.pendingUrlWarning = null;
+      latestDraft.awaitingConfirmation = true;
+      if (latestDraft.pendingMediaReminder && !latestDraft.mediaAttachment) {
+        finalAssistantMessage = `${finalAssistantMessage} Since you also mentioned attaching a file, you can upload it now using the 📎 button or say "upload file"!`;
+      }
+      latestDraft.chatMessages.push(userChatMsg, {
+        id: assistantMsgId,
+        role: 'assistant' as const,
+        content: finalAssistantMessage,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  } else if (aiResult.action === 'request_upload') {
+    latestDraft.awaitingConfirmation = false;
     latestDraft.chatMessages.push(userChatMsg, {
       id: assistantMsgId,
       role: 'assistant' as const,
       content: finalAssistantMessage,
       createdAt: new Date().toISOString(),
+      uploadPrompt: {
+        acceptedHint: 'PDF, Image, Video, or Document',
+        guidance: aiResult.uploadGuidance || finalAssistantMessage,
+      },
     });
   } else {
     latestDraft.awaitingConfirmation = false;
@@ -1665,6 +1915,13 @@ router.post('/drafts/:draftId/voice', authenticate, async (req: AuthRequest, res
     return;
   }
 
+  const priorUserChat = (draft.chatMessages || []).filter((m) => m.role === 'user');
+  const replyLanguage = resolveStickyConversationLanguage({
+    currentText: sttResult.transcript,
+    currentDetected: sttResult.spokenLanguage,
+    recentUserMessages: priorUserChat,
+  });
+
   const turn = await processDraftChatTurn({
     draft,
     cleanMsg: sttResult.englishCommand,
@@ -1683,12 +1940,10 @@ router.post('/drafts/:draftId/voice', authenticate, async (req: AuthRequest, res
     action: turn.action || 'draft',
     draftHeading: turn.savedDraft.heading,
     draftBody: turn.savedDraft.body,
-    spokenLanguage: sttResult.spokenLanguage,
+    spokenLanguage: replyLanguage,
     awaitingConfirmation: turn.savedDraft.awaitingConfirmation,
     hasVersionCards: (turn.savedDraft.draftVersions || []).length > 0,
   });
-
-  const replyLanguage = sttResult.spokenLanguage;
   const synth = voiceReplyEnabled
     ? await synthesizeVoiceReply({
         text: spokenText,
@@ -1746,6 +2001,342 @@ router.post('/drafts/:draftId/voice', authenticate, async (req: AuthRequest, res
       mimeType: synth.mimeType,
     },
   });
+});
+
+router.post('/drafts/:draftId/upload-media', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { fileName, mimeType, fileBase64, url } = req.body as {
+    fileName?: string;
+    mimeType?: string;
+    fileBase64?: string;
+    url?: string;
+  };
+
+  let buf: Buffer;
+  let resolvedName = (fileName || 'uploaded-file').trim();
+  let resolvedMime = (mimeType || '').trim();
+  let finalUrl = '';
+  let source: 'upload' | 'url' = 'upload';
+
+  if (url && typeof url === 'string' && url.trim()) {
+    source = 'url';
+    finalUrl = url.trim();
+    const fetched = await fetch(finalUrl, { signal: AbortSignal.timeout(15_000) });
+    if (!fetched.ok) {
+      res.status(400).json({ success: false, message: `Unable to fetch online file (${fetched.status}).` });
+      return;
+    }
+    buf = Buffer.from(await fetched.arrayBuffer());
+    resolvedMime = resolvedMime || fetched.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+    if (!fileName) {
+      try {
+        resolvedName = decodeURIComponent(new URL(finalUrl).pathname.split('/').pop() || 'online-file');
+      } catch {
+        resolvedName = 'online-file';
+      }
+    }
+  } else if (fileBase64 && typeof fileBase64 === 'string') {
+    const cleanB64 = fileBase64.includes(',') ? fileBase64.split(',').pop() || '' : fileBase64;
+    buf = Buffer.from(cleanB64, 'base64');
+    if (buf.length === 0 || buf.length > 18 * 1024 * 1024) {
+      res.status(400).json({ success: false, message: 'File must be between 1 byte and 18 MB.' });
+      return;
+    }
+    const safeName = resolvedName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-80) || 'file';
+    const diskName = `${draft.draftId}_${Date.now()}_${safeName}`;
+    const campaignsDir = path.resolve(process.cwd(), 'uploads/campaigns');
+    fs.mkdirSync(campaignsDir, { recursive: true });
+    fs.writeFileSync(path.join(campaignsDir, diskName), buf);
+    finalUrl = `/api/uploads/campaigns/${diskName}`;
+  } else {
+    res.status(400).json({ success: false, message: 'Provide a file upload or online file URL.' });
+    return;
+  }
+
+  const analysis = await analyzeUploadedMediaForCampaign({
+    fileName: resolvedName,
+    mimeType: resolvedMime,
+    buffer: buf,
+    campaignTitle: draft.title,
+    campaignHeading: draft.heading,
+    campaignBody: draft.body,
+  });
+
+  // Mark any active upload prompts as resolved
+  for (const msg of draft.chatMessages) {
+    if (msg.uploadPrompt && !msg.uploadPrompt.dismissed) {
+      msg.uploadPrompt.dismissed = true;
+    }
+  }
+
+  const userMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+  const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+
+  if (analysis.isRelated) {
+    draft.mediaAttachment = {
+      kind: analysis.kind,
+      fileName: resolvedName,
+      mimeType: resolvedMime || 'application/octet-stream',
+      sizeBytes: buf.length,
+      url: finalUrl,
+      source,
+      summary: analysis.summary,
+      isRelated: true,
+      relevanceNote: analysis.relevanceNote,
+    };
+    draft.pendingMediaReview = null;
+    draft.pendingMediaReminder = false;
+    draft.canonicalRevision += 1;
+    if (draft.heading || draft.body) {
+      draft.step = 'preview';
+      draft.awaitingConfirmation = true;
+    }
+    clearDraftTemplateApproval(draft);
+
+    const assistantContent = `I read "${resolvedName}" (${analysis.kind}): ${analysis.summary} It matches your campaign, so I’ve attached it to your WATI Utility template preview. Ready to proceed or want any edits?`;
+    draft.chatMessages.push(
+      {
+        id: userMsgId,
+        role: 'user',
+        content: `Uploaded ${analysis.kind}: ${resolvedName}`,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: assistantMsgId,
+        role: 'assistant',
+        content: assistantContent,
+        createdAt: new Date().toISOString(),
+      }
+    );
+  } else {
+    draft.pendingMediaReview = {
+      kind: analysis.kind,
+      fileName: resolvedName,
+      mimeType: resolvedMime || 'application/octet-stream',
+      sizeBytes: buf.length,
+      url: finalUrl,
+      source,
+      summary: analysis.summary,
+      isRelated: false,
+      relevanceNote: analysis.relevanceNote,
+    };
+    draft.awaitingConfirmation = false;
+    const assistantContent = `Are you sure this is the right file? You uploaded "${resolvedName}" — ${analysis.summary} (${analysis.relevanceNote}). It doesn’t seem related to your campaign. Should I attach it anyway or upload a different file?`;
+    draft.chatMessages.push(
+      {
+        id: userMsgId,
+        role: 'user',
+        content: `Uploaded ${analysis.kind}: ${resolvedName}`,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: assistantMsgId,
+        role: 'assistant',
+        content: assistantContent,
+        createdAt: new Date().toISOString(),
+        mediaReviewOffer: {
+          fileName: resolvedName,
+          kind: analysis.kind,
+          summary: analysis.summary,
+          isRelated: false,
+          relevanceNote: analysis.relevanceNote,
+        },
+      }
+    );
+  }
+
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft, analysis });
+});
+
+router.post('/drafts/:draftId/cancel-upload', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  draft.pendingMediaReview = null;
+  for (const msg of draft.chatMessages) {
+    if (msg.uploadPrompt) msg.uploadPrompt.dismissed = true;
+  }
+  draft.chatMessages.push({
+    id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+    role: 'assistant',
+    content: 'Upload cancelled. If you want to upload again just tell me, or if you want to use an online file just drop the URL here in chat!',
+    createdAt: new Date().toISOString(),
+  });
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft });
+});
+
+router.post('/drafts/:draftId/resolve-media-review', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { decision } = req.body as { decision?: 'attach' | 'reject' };
+  const pending = draft.pendingMediaReview;
+  if (!pending) {
+    res.status(400).json({ success: false, message: 'No pending media review to resolve.' });
+    return;
+  }
+
+  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
+    if (draft.chatMessages[i].mediaReviewOffer && !draft.chatMessages[i].mediaReviewOffer!.resolved) {
+      draft.chatMessages[i].mediaReviewOffer!.resolved = decision === 'attach' ? 'attached' : 'rejected';
+      break;
+    }
+  }
+
+  if (decision === 'attach') {
+    draft.mediaAttachment = { ...pending };
+    draft.pendingMediaReview = null;
+    draft.pendingMediaReminder = false;
+    draft.canonicalRevision += 1;
+    draft.step = 'preview';
+    draft.awaitingConfirmation = true;
+    clearDraftTemplateApproval(draft);
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: `Okay, I’ve attached "${pending.fileName}" to your WATI Utility template preview. Would you like any other edits or shall we proceed?`,
+      createdAt: new Date().toISOString(),
+    });
+  } else {
+    draft.pendingMediaReview = null;
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'No problem — I skipped that file. Please upload the right file or drop an online file URL in chat.',
+      createdAt: new Date().toISOString(),
+      uploadPrompt: {
+        acceptedHint: 'PDF, Image, Video, or Document',
+        guidance: 'Pick the right file from your Downloads/Desktop folder or drop an online file URL in chat.',
+      },
+    });
+  }
+
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft });
+});
+
+router.post('/drafts/:draftId/resolve-url-warning', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { decision } = req.body as { decision?: 'keep' | 'adjust' };
+  const warning = draft.pendingUrlWarning;
+
+  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
+    if (draft.chatMessages[i].urlWarningOffer && !draft.chatMessages[i].urlWarningOffer!.resolved) {
+      draft.chatMessages[i].urlWarningOffer!.resolved = decision === 'adjust' ? 'adjusted' : 'kept';
+      break;
+    }
+  }
+
+  if (decision === 'adjust' && warning?.adjustedSuggestion?.body) {
+    draft.body = warning.adjustedSuggestion.body;
+    draft.pendingUrlWarning = null;
+    draft.canonicalRevision += 1;
+    draft.step = 'preview';
+    draft.awaitingConfirmation = true;
+    clearDraftTemplateApproval(draft);
+    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery');
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'Done — I adjusted your message to 100% Meta Utility-safe wording without external marketing links so Meta won’t block delivery. Ready to proceed?',
+      createdAt: new Date().toISOString(),
+    });
+  } else {
+    draft.pendingUrlWarning = null;
+    draft.awaitingConfirmation = true;
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'Understood — keeping the URL/link in your template. Say "proceed" or click Continue whenever you are ready.',
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft });
+});
+
+router.post('/drafts/:draftId/resolve-media-reminder', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { decision } = req.body as { decision?: 'upload' | 'skip' };
+  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
+    if (draft.chatMessages[i].mediaReminderOffer && !draft.chatMessages[i].mediaReminderOffer!.resolved) {
+      draft.chatMessages[i].mediaReminderOffer!.resolved = decision === 'upload' ? 'uploaded' : 'skipped';
+      break;
+    }
+  }
+
+  if (decision === 'upload') {
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'Great! Please choose your file in the upload popup (or paste an online file URL).',
+      createdAt: new Date().toISOString(),
+      uploadPrompt: {
+        acceptedHint: 'PDF, Image, Video, or Document',
+        guidance: 'Pick your file from Downloads/Desktop or paste an online file URL.',
+      },
+    });
+    draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+    await draft.save();
+    res.json({ success: true, action: 'request_upload', draft });
+    return;
+  }
+
+  draft.pendingMediaReminder = false;
+  draft.step = 'recipients';
+  draft.awaitingConfirmation = false;
+  draft.chatMessages.push({
+    id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+    role: 'assistant',
+    content: 'Okay, continuing without a file attachment — moving to recipient selection.',
+    createdAt: new Date().toISOString(),
+  });
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, action: 'advance_to_recipients', draft });
+});
+
+router.delete('/drafts/:draftId/media', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+  draft.mediaAttachment = null;
+  draft.pendingMediaReview = null;
+  draft.canonicalRevision += 1;
+  clearDraftTemplateApproval(draft);
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft });
 });
 
 router.post('/voice/tts', authenticate, async (req: AuthRequest, res: Response) => {
@@ -1860,7 +2451,12 @@ router.post('/drafts/:draftId/recipient-chat', authenticate, async (req: AuthReq
   }
 
   const detected = detectSpokenLanguage(cleanMsg);
-  const replyLang: 'en' | 'ta' = detected === 'ta' ? 'ta' : preferredLanguage === 'ta' && /^(?:ok|okay|yes|proceed)$/i.test(cleanMsg) ? 'ta' : 'en';
+  const priorRecipientUserMsgs = (draft.recipientChatMessages || []).filter((m) => m.role === 'user');
+  const replyLang: 'en' | 'ta' = resolveStickyConversationLanguage({
+    currentText: cleanMsg,
+    currentDetected: detected === 'ta' ? 'ta' : preferredLanguage === 'ta' && priorRecipientUserMsgs.length === 0 ? 'ta' : detected,
+    recentUserMessages: priorRecipientUserMsgs,
+  });
   const englishCommand = detected === 'ta' ? await translateTamilToEnglishRecipientCommand(cleanMsg) : cleanMsg;
 
   const turn = await executeRecipientAssistantTurn({
@@ -1924,16 +2520,21 @@ router.post('/drafts/:draftId/recipient-voice', authenticate, async (req: AuthRe
     return;
   }
 
+  const priorRecipientUserMsgs = (draft.recipientChatMessages || []).filter((m) => m.role === 'user');
+  const replyLanguage = resolveStickyConversationLanguage({
+    currentText: sttResult.transcript,
+    currentDetected: sttResult.spokenLanguage,
+    recentUserMessages: priorRecipientUserMsgs,
+  });
+
   const turn = await executeRecipientAssistantTurn({
     draft,
     commandEnglish: sttResult.englishCommand,
     userDisplay: sttResult.transcript,
-    spokenLanguage: sttResult.spokenLanguage,
+    spokenLanguage: replyLanguage,
     clientSelectedEmployeeIds: selectedEmployeeIds,
     user: req.user!,
   });
-
-  const replyLanguage = sttResult.spokenLanguage;
   const synth = voiceReplyEnabled
     ? await synthesizeVoiceReply({
         text: turn.replyText,
@@ -1989,6 +2590,342 @@ router.post('/drafts/:draftId/recipient-voice', authenticate, async (req: AuthRe
       mimeType: synth.mimeType,
     },
   });
+});
+
+router.post('/drafts/:draftId/upload-media', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { fileName, mimeType, fileBase64, url } = req.body as {
+    fileName?: string;
+    mimeType?: string;
+    fileBase64?: string;
+    url?: string;
+  };
+
+  let buf: Buffer;
+  let resolvedName = (fileName || 'uploaded-file').trim();
+  let resolvedMime = (mimeType || '').trim();
+  let finalUrl = '';
+  let source: 'upload' | 'url' = 'upload';
+
+  if (url && typeof url === 'string' && url.trim()) {
+    source = 'url';
+    finalUrl = url.trim();
+    const fetched = await fetch(finalUrl, { signal: AbortSignal.timeout(15_000) });
+    if (!fetched.ok) {
+      res.status(400).json({ success: false, message: `Unable to fetch online file (${fetched.status}).` });
+      return;
+    }
+    buf = Buffer.from(await fetched.arrayBuffer());
+    resolvedMime = resolvedMime || fetched.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+    if (!fileName) {
+      try {
+        resolvedName = decodeURIComponent(new URL(finalUrl).pathname.split('/').pop() || 'online-file');
+      } catch {
+        resolvedName = 'online-file';
+      }
+    }
+  } else if (fileBase64 && typeof fileBase64 === 'string') {
+    const cleanB64 = fileBase64.includes(',') ? fileBase64.split(',').pop() || '' : fileBase64;
+    buf = Buffer.from(cleanB64, 'base64');
+    if (buf.length === 0 || buf.length > 18 * 1024 * 1024) {
+      res.status(400).json({ success: false, message: 'File must be between 1 byte and 18 MB.' });
+      return;
+    }
+    const safeName = resolvedName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-80) || 'file';
+    const diskName = `${draft.draftId}_${Date.now()}_${safeName}`;
+    const campaignsDir = path.resolve(process.cwd(), 'uploads/campaigns');
+    fs.mkdirSync(campaignsDir, { recursive: true });
+    fs.writeFileSync(path.join(campaignsDir, diskName), buf);
+    finalUrl = `/api/uploads/campaigns/${diskName}`;
+  } else {
+    res.status(400).json({ success: false, message: 'Provide a file upload or online file URL.' });
+    return;
+  }
+
+  const analysis = await analyzeUploadedMediaForCampaign({
+    fileName: resolvedName,
+    mimeType: resolvedMime,
+    buffer: buf,
+    campaignTitle: draft.title,
+    campaignHeading: draft.heading,
+    campaignBody: draft.body,
+  });
+
+  // Mark any active upload prompts as resolved
+  for (const msg of draft.chatMessages) {
+    if (msg.uploadPrompt && !msg.uploadPrompt.dismissed) {
+      msg.uploadPrompt.dismissed = true;
+    }
+  }
+
+  const userMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+  const assistantMsgId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+
+  if (analysis.isRelated) {
+    draft.mediaAttachment = {
+      kind: analysis.kind,
+      fileName: resolvedName,
+      mimeType: resolvedMime || 'application/octet-stream',
+      sizeBytes: buf.length,
+      url: finalUrl,
+      source,
+      summary: analysis.summary,
+      isRelated: true,
+      relevanceNote: analysis.relevanceNote,
+    };
+    draft.pendingMediaReview = null;
+    draft.pendingMediaReminder = false;
+    draft.canonicalRevision += 1;
+    if (draft.heading || draft.body) {
+      draft.step = 'preview';
+      draft.awaitingConfirmation = true;
+    }
+    clearDraftTemplateApproval(draft);
+
+    const assistantContent = `I read "${resolvedName}" (${analysis.kind}): ${analysis.summary} It matches your campaign, so I’ve attached it to your WATI Utility template preview. Ready to proceed or want any edits?`;
+    draft.chatMessages.push(
+      {
+        id: userMsgId,
+        role: 'user',
+        content: `Uploaded ${analysis.kind}: ${resolvedName}`,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: assistantMsgId,
+        role: 'assistant',
+        content: assistantContent,
+        createdAt: new Date().toISOString(),
+      }
+    );
+  } else {
+    draft.pendingMediaReview = {
+      kind: analysis.kind,
+      fileName: resolvedName,
+      mimeType: resolvedMime || 'application/octet-stream',
+      sizeBytes: buf.length,
+      url: finalUrl,
+      source,
+      summary: analysis.summary,
+      isRelated: false,
+      relevanceNote: analysis.relevanceNote,
+    };
+    draft.awaitingConfirmation = false;
+    const assistantContent = `Are you sure this is the right file? You uploaded "${resolvedName}" — ${analysis.summary} (${analysis.relevanceNote}). It doesn’t seem related to your campaign. Should I attach it anyway or upload a different file?`;
+    draft.chatMessages.push(
+      {
+        id: userMsgId,
+        role: 'user',
+        content: `Uploaded ${analysis.kind}: ${resolvedName}`,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: assistantMsgId,
+        role: 'assistant',
+        content: assistantContent,
+        createdAt: new Date().toISOString(),
+        mediaReviewOffer: {
+          fileName: resolvedName,
+          kind: analysis.kind,
+          summary: analysis.summary,
+          isRelated: false,
+          relevanceNote: analysis.relevanceNote,
+        },
+      }
+    );
+  }
+
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft, analysis });
+});
+
+router.post('/drafts/:draftId/cancel-upload', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  draft.pendingMediaReview = null;
+  for (const msg of draft.chatMessages) {
+    if (msg.uploadPrompt) msg.uploadPrompt.dismissed = true;
+  }
+  draft.chatMessages.push({
+    id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+    role: 'assistant',
+    content: 'Upload cancelled. If you want to upload again just tell me, or if you want to use an online file just drop the URL here in chat!',
+    createdAt: new Date().toISOString(),
+  });
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft });
+});
+
+router.post('/drafts/:draftId/resolve-media-review', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { decision } = req.body as { decision?: 'attach' | 'reject' };
+  const pending = draft.pendingMediaReview;
+  if (!pending) {
+    res.status(400).json({ success: false, message: 'No pending media review to resolve.' });
+    return;
+  }
+
+  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
+    if (draft.chatMessages[i].mediaReviewOffer && !draft.chatMessages[i].mediaReviewOffer!.resolved) {
+      draft.chatMessages[i].mediaReviewOffer!.resolved = decision === 'attach' ? 'attached' : 'rejected';
+      break;
+    }
+  }
+
+  if (decision === 'attach') {
+    draft.mediaAttachment = { ...pending };
+    draft.pendingMediaReview = null;
+    draft.pendingMediaReminder = false;
+    draft.canonicalRevision += 1;
+    draft.step = 'preview';
+    draft.awaitingConfirmation = true;
+    clearDraftTemplateApproval(draft);
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: `Okay, I’ve attached "${pending.fileName}" to your WATI Utility template preview. Would you like any other edits or shall we proceed?`,
+      createdAt: new Date().toISOString(),
+    });
+  } else {
+    draft.pendingMediaReview = null;
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'No problem — I skipped that file. Please upload the right file or drop an online file URL in chat.',
+      createdAt: new Date().toISOString(),
+      uploadPrompt: {
+        acceptedHint: 'PDF, Image, Video, or Document',
+        guidance: 'Pick the right file from your Downloads/Desktop folder or drop an online file URL in chat.',
+      },
+    });
+  }
+
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft });
+});
+
+router.post('/drafts/:draftId/resolve-url-warning', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { decision } = req.body as { decision?: 'keep' | 'adjust' };
+  const warning = draft.pendingUrlWarning;
+
+  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
+    if (draft.chatMessages[i].urlWarningOffer && !draft.chatMessages[i].urlWarningOffer!.resolved) {
+      draft.chatMessages[i].urlWarningOffer!.resolved = decision === 'adjust' ? 'adjusted' : 'kept';
+      break;
+    }
+  }
+
+  if (decision === 'adjust' && warning?.adjustedSuggestion?.body) {
+    draft.body = warning.adjustedSuggestion.body;
+    draft.pendingUrlWarning = null;
+    draft.canonicalRevision += 1;
+    draft.step = 'preview';
+    draft.awaitingConfirmation = true;
+    clearDraftTemplateApproval(draft);
+    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery');
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'Done — I adjusted your message to 100% Meta Utility-safe wording without external marketing links so Meta won’t block delivery. Ready to proceed?',
+      createdAt: new Date().toISOString(),
+    });
+  } else {
+    draft.pendingUrlWarning = null;
+    draft.awaitingConfirmation = true;
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'Understood — keeping the URL/link in your template. Say "proceed" or click Continue whenever you are ready.',
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft });
+});
+
+router.post('/drafts/:draftId/resolve-media-reminder', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+
+  const { decision } = req.body as { decision?: 'upload' | 'skip' };
+  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
+    if (draft.chatMessages[i].mediaReminderOffer && !draft.chatMessages[i].mediaReminderOffer!.resolved) {
+      draft.chatMessages[i].mediaReminderOffer!.resolved = decision === 'upload' ? 'uploaded' : 'skipped';
+      break;
+    }
+  }
+
+  if (decision === 'upload') {
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'Great! Please choose your file in the upload popup (or paste an online file URL).',
+      createdAt: new Date().toISOString(),
+      uploadPrompt: {
+        acceptedHint: 'PDF, Image, Video, or Document',
+        guidance: 'Pick your file from Downloads/Desktop or paste an online file URL.',
+      },
+    });
+    draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+    await draft.save();
+    res.json({ success: true, action: 'request_upload', draft });
+    return;
+  }
+
+  draft.pendingMediaReminder = false;
+  draft.step = 'recipients';
+  draft.awaitingConfirmation = false;
+  draft.chatMessages.push({
+    id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+    role: 'assistant',
+    content: 'Okay, continuing without a file attachment — moving to recipient selection.',
+    createdAt: new Date().toISOString(),
+  });
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, action: 'advance_to_recipients', draft });
+});
+
+router.delete('/drafts/:draftId/media', authenticate, async (req: AuthRequest, res: Response) => {
+  const draft = await CampaignDraftModel.findOne({ draftId: String(req.params.draftId) });
+  if (!draft || !await CampaignModel.exists({ campaignId: draft.campaignId, deletedAt: null })) {
+    res.status(404).json({ success: false, message: 'Draft not found.' });
+    return;
+  }
+  draft.mediaAttachment = null;
+  draft.pendingMediaReview = null;
+  draft.canonicalRevision += 1;
+  clearDraftTemplateApproval(draft);
+  draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
+  await draft.save();
+  res.json({ success: true, draft });
 });
 
 // Restore a specific historical template version by clicking a version card in chat
@@ -2183,6 +3120,7 @@ router.post('/runs', authenticate, async (req: AuthRequest, res: Response) => {
       footer: draft.footer,
       templateMode: draft.templateMode,
       fixedTemplateName: draft.fixedTemplateName,
+      mediaAttachment: draft.mediaAttachment || null,
       demoSimulatePending: WatiAdapter.isDemoMode() ? input.demoSimulatePending : undefined,
       demoApprovalDelayMs: WatiAdapter.isDemoMode() ? input.demoApprovalDelayMs : undefined,
     });

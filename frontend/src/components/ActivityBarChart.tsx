@@ -3,7 +3,7 @@ import { BarChart3, Table2 } from 'lucide-react';
 import { ActivityBucket } from '../types';
 
 const SERIES_META = [
-  { key: 'sent' as const, label: 'Sent', color: '#074742', swatchClass: 'bg-[#074742]' },
+  { key: 'sent' as const, label: 'Sent', color: '#0F766E', swatchClass: 'bg-[#0F766E]' },
   { key: 'read' as const, label: 'Read', color: '#2563EB', swatchClass: 'bg-[#2563EB]' },
   { key: 'failed' as const, label: 'Failed', color: '#B43838', swatchClass: 'bg-[#B43838]' },
   { key: 'replies' as const, label: 'Replies', color: '#6D28D9', swatchClass: 'bg-[#6D28D9]' },
@@ -166,9 +166,9 @@ export function ActivityBarChart({
         {activeBucket && (
           <div
             role="status"
-            className="text-[12.5px] bg-[#E2F0ED] text-[#0F2321] border border-[#9CC5BE] rounded-xl shadow-sm px-3 py-1 tabular-nums flex flex-wrap items-center gap-2.5"
+            className="text-[12.5px] bg-[#E6F4F1] text-[#162624] border border-[#B2D3CE] rounded-xl shadow-sm px-3 py-1 tabular-nums flex flex-wrap items-center gap-2.5"
           >
-            <span className="font-semibold text-[#074742]">{activeBucket.fullDateLabel || activeBucket.label}</span>
+            <span className="font-semibold text-[#0F766E]">{activeBucket.fullDateLabel || activeBucket.label}</span>
             <span>Sent {activeBucket.sent}</span>
             <span>Read {activeBucket.read}</span>
             <span className="text-[#B43838]">Failed {activeBucket.failed}</span>

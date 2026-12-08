@@ -254,6 +254,33 @@ export interface RecipientChatMessage {
   voiceMeta?: VoiceChatMeta;
 }
 
+export interface DraftMediaAttachment {
+  kind: 'image' | 'video' | 'document';
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  url: string;
+  source: 'upload' | 'url';
+  summary?: string;
+  isRelated?: boolean;
+  relevanceNote?: string;
+}
+
+export interface PendingMediaReview extends DraftMediaAttachment {
+  summary: string;
+  isRelated: boolean;
+  relevanceNote: string;
+}
+
+export interface PendingUrlWarning {
+  urls: string[];
+  reason: string;
+  adjustedSuggestion?: {
+    body: string;
+    summary: string;
+  };
+}
+
 export interface DraftChatMessage {
   id: string;
   role: 'assistant' | 'user';
@@ -261,6 +288,23 @@ export interface DraftChatMessage {
   createdAt: string;
   versionCards?: DraftVersionSnapshot[];
   spellingFixOffer?: PendingSpellingFix & { applied?: boolean };
+  uploadPrompt?: { acceptedHint: string; guidance?: string; dismissed?: boolean };
+  mediaReviewOffer?: {
+    fileName: string;
+    kind: string;
+    summary: string;
+    isRelated: boolean;
+    relevanceNote: string;
+    resolved?: 'attached' | 'rejected';
+  };
+  urlWarningOffer?: {
+    urls: string[];
+    reason: string;
+    resolved?: 'kept' | 'adjusted';
+  };
+  mediaReminderOffer?: {
+    resolved?: 'uploaded' | 'skipped';
+  };
   voiceMeta?: VoiceChatMeta;
 }
 
@@ -277,6 +321,10 @@ export interface CampaignDraft {
   footer: string;
   draftVersions?: DraftVersionSnapshot[];
   pendingSpellingFix?: PendingSpellingFix | null;
+  mediaAttachment?: DraftMediaAttachment | null;
+  pendingMediaReview?: PendingMediaReview | null;
+  pendingUrlWarning?: PendingUrlWarning | null;
+  pendingMediaReminder?: boolean;
   templateMode: 'dynamic' | 'fixed';
   fixedTemplateName?: string;
   lockedHeader?: string;

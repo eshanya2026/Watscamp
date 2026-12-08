@@ -7,6 +7,8 @@ import {
   CheckCheck,
   ChevronLeft,
   EllipsisVertical,
+  FileText,
+  Film,
   Lock,
   Mic,
   Paperclip,
@@ -15,6 +17,7 @@ import {
   Wifi,
 } from 'lucide-react';
 
+import { DraftMediaAttachment } from '../types';
 import { hasInlineFormatting, MessageText } from './MessageText';
 
 export interface MessageParts {
@@ -22,6 +25,7 @@ export interface MessageParts {
   heading: string;
   body: string;
   footer: string;
+  mediaAttachment?: DraftMediaAttachment | null;
   templateMode?: 'dynamic' | 'fixed';
   lockedHeader?: string;
   lockedBodyPrefix?: string;
@@ -134,6 +138,32 @@ export function PhoneFrame({
               aria-hidden="true"
               className="absolute -left-[6px] top-0 w-0 h-0 border-t-[7px] border-t-white border-l-[7px] border-l-transparent"
             />
+            {message.mediaAttachment && (
+              <div className="mb-2 rounded-lg overflow-hidden border border-[#E5EAE6] bg-[#F5F7F5]">
+                {message.mediaAttachment.kind === 'image' ? (
+                  <img
+                    src={message.mediaAttachment.url}
+                    alt={message.mediaAttachment.fileName}
+                    className="w-full max-h-36 object-cover"
+                  />
+                ) : message.mediaAttachment.kind === 'video' ? (
+                  <div className="px-2.5 py-2 flex items-center gap-2 text-[12px] text-[#074742]">
+                    <Film className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="font-medium truncate">{message.mediaAttachment.fileName}</span>
+                  </div>
+                ) : (
+                  <div className="px-2.5 py-2 flex items-center gap-2 text-[12px] text-[#074742]">
+                    <FileText className="w-4 h-4 shrink-0 text-[#B43838]" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium truncate text-[#111B21]">{message.mediaAttachment.fileName}</div>
+                      <div className="text-[10.5px] text-[#667781]">
+                        {Math.max(1, Math.round((message.mediaAttachment.sizeBytes || 1024) / 1024))} KB · Document
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             {prefix && (
               <div className="text-[14px] leading-[19px] text-[#111B21] mb-0.5">
                 <MessageText text={prefix} boldByDefault />

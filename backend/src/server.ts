@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -11,7 +13,7 @@ import { runSeed } from './scripts/seed.js';
 export function createApp() {
   const app = express();
 
-  app.use(helmet());
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(
     cors({
       origin: ENV.FRONTEND_ORIGIN ? [ENV.FRONTEND_ORIGIN, 'http://localhost:5173', 'http://127.0.0.1:5173'] : '*',
@@ -20,8 +22,12 @@ export function createApp() {
     })
   );
   app.use(morgan(':method :url :status :res[content-length] - :response-time ms'));
-  app.use(express.json({ limit: '10mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+  app.use(express.json({ limit: '25mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+  const uploadsDir = path.resolve(process.cwd(), 'uploads');
+  fs.mkdirSync(path.join(uploadsDir, 'campaigns'), { recursive: true });
+  app.use('/api/uploads', express.static(uploadsDir));
 
   app.use('/api', apiRoutes);
 

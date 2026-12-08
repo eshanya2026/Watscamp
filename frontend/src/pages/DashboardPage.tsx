@@ -95,7 +95,7 @@ export function DashboardPage() {
       value: kpis.totalCampaigns,
       meta: data?.dateRange?.label || 'Launched runs',
       icon: Megaphone,
-      iconBg: 'bg-[#E2F0ED] text-[#074742]',
+      iconBg: 'bg-[#E6F4F1] text-[#0F766E]',
     },
     {
       label: 'Messages sent',
@@ -105,7 +105,7 @@ export function DashboardPage() {
           ? `${kpis.messagesFailed} failed deliveries`
           : 'Unique delivery milestones',
       icon: Send,
-      iconBg: 'bg-[#E2F0ED] text-[#074742]',
+      iconBg: 'bg-[#E6F4F1] text-[#0F766E]',
     },
     {
       label: 'Messages read',
@@ -129,11 +129,11 @@ export function DashboardPage() {
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="page-title">Dashboard</h1>
-          <p className="text-[14px] text-[#445C59] mt-1">
+          <p className="text-[14px] text-[#526663] mt-1">
             Hospital WhatsApp broadcast performance and department reach.
           </p>
         </div>
-        <div className="text-[12.5px] font-medium text-[#445C59] bg-white border border-[#CDDDD9] rounded-full shadow-sm px-3.5 py-1.5 tabular-nums">
+        <div className="text-[12.5px] font-medium text-[#526663] bg-white border border-[#D8E3E0] rounded-full shadow-sm px-3.5 py-1.5 tabular-nums">
           Timezone: Asia/Kolkata (IST)
         </div>
       </header>

@@ -36,7 +36,7 @@ export interface DraftVersionBrief {
 }
 
 export interface CampaignDraftAiResult {
-  action: 'draft' | 'question' | 'advance_to_recipients' | 'show_versions' | 'restore_version';
+  action: 'draft' | 'question' | 'advance_to_recipients' | 'show_versions' | 'restore_version' | 'request_upload';
   category: 'UTILITY';
   prefix: string;
   title: string;
@@ -44,6 +44,7 @@ export interface CampaignDraftAiResult {
   body: string;
   footer: string;
   targetVersionNumber?: number;
+  uploadGuidance?: string;
   assistantMessage: string;
   providerUsed: 'gemini' | 'groq' | 'demo';
   isDemoResponse: boolean;
@@ -86,14 +87,17 @@ export const ReportQuerySpecSchema = z.object({
 export type ReportQuerySpec = z.infer<typeof ReportQuerySpecSchema>;
 
 const DraftOutputSchema = z.object({
-  action: z.enum(['draft', 'question', 'advance_to_recipients', 'show_versions', 'restore_version']),
+  action: z.enum(['draft', 'question', 'advance_to_recipients', 'show_versions', 'restore_version', 'request_upload']),
   category: z.string().optional().default(FIXED_TEMPLATE_CATEGORY),
   prefix: z.string().max(80).optional().default(''),
   title: z.string().max(120).optional().default(''),
   heading: z.string().max(120).optional().default(''),
   body: z.string().max(2000).optional().default(''),
   footer: z.string().max(200).optional().default(''),
-  targetVersionNumber: z.coerce.number().int().positive().nullable().optional(),
+  targetVersionNumber: z.preprocess(
+    (v) => (v === null || v === undefined || v === '' || Number(v) <= 0 ? undefined : Number(v)),
+    z.number().int().positive().optional()
+  ),
   assistantMessage: z.string().max(600).optional().default(''),
 });
 
@@ -937,6 +941,65 @@ export async function draftOrReviseCampaignWithAi(params: {
       assistantMessage: currentDraft?.body
         ? 'Hi! 👋 Would you like help changing this campaign or planning another one?'
         : 'Hi! 👋 Can I help you create a campaign? Tell me what you’d like to announce and who should receive it.',
+      providerUsed: 'demo',
+      isDemoResponse: false,
+    };
+  }
+
+  // Deterministic file-upload / media-attachment intent & guidance (when no inline URL is already pasted)
+  const hasInlineWebUrl = /\b(?:https?:\/\/|www\.)[^\s]+/i.test(userMessage);
+  const mentionsCreateCampaign =
+    /\b(?:create|draft|make|write|prepare|ready|build|new)\b.*\b(?:campaign|notice|message|template|circular|announcement|event)\b/i.test(
+      userMessage
+    ) || /\b(?:event|meeting|celebration|camp|workshop|holiday|notice)\b/i.test(userMessage);
+  const mentionsMediaWord =
+    /\b(?:upload|attach|browse|downloads?|desktop)\b/i.test(userMessage) ||
+    /\b(?:pdf|image|photo|picture|pic|poster|flyer|video|clip|file|document|doc|attachment)\b/i.test(
+      userMessage
+    );
+  const asksHowToUpload = /\b(?:how\s+to\s+upload|don'?t\s+know\s+how\s+to\s+upload|downloads?|desktop)\b/i.test(
+    userMessage
+  );
+
+  // If user asks to create a campaign with a file on start (no draft yet), DON'T pop up upload immediately:
+  // - If they didn't provide campaign details yet, ask for template content first.
+  // - If they DID provide event/campaign details, let the AI draft the template first!
+  if (!hasInlineWebUrl && mentionsMediaWord && (!hasExistingDraft || mentionsCreateCampaign) && !asksHowToUpload) {
+    const hasSpecificTopic =
+      /\b(?:for|about|regarding|on)\s+(?!a\s+file|pdf|image|video|something\b)[a-z]{3,}/i.test(userMessage) &&
+      !/\bfor\s+something\b/i.test(userMessage);
+
+    if (!hasExistingDraft && !hasSpecificTopic) {
+      return {
+        prefix: '',
+        title: '',
+        heading: '',
+        body: '',
+        footer: '',
+        action: 'question',
+        category: FIXED_TEMPLATE_CATEGORY,
+        assistantMessage:
+          'Sure! First, tell me what your campaign message should say (the event, notice, date, or details). Once your template preview is ready, I’ll ask you to upload your PDF/image/file.',
+        providerUsed: 'demo',
+        isDemoResponse: false,
+      };
+    }
+    // Otherwise fall through so AI drafts the template content first!
+  } else if (!hasInlineWebUrl && mentionsMediaWord && (hasExistingDraft || asksHowToUpload)) {
+    const mentionsFolder = /\b(?:downloads?|desktop|folder|computer|laptop|pc)\b/i.test(userMessage);
+    const guidance = mentionsFolder
+      ? 'In the upload popup that just opened, click "Browse file" (or drag & drop your file), open your Downloads or Desktop folder, pick your PDF, image, video, or document, and click Upload & Analyze. Or if it’s an online file, just paste the URL here in chat!'
+      : 'I’ve opened the file upload popup for you! Select any PDF, image, video, or document from your computer (Downloads/Desktop), and I’ll read and verify it before adding it to your WhatsApp Utility template — or just paste an online file URL here in chat.';
+    return {
+      prefix: currentDraft?.prefix ?? '',
+      title: currentDraft?.title ?? '',
+      heading: currentDraft?.heading ?? '',
+      body: currentDraft?.body ?? '',
+      footer: currentDraft?.footer ?? '',
+      action: 'request_upload',
+      category: FIXED_TEMPLATE_CATEGORY,
+      uploadGuidance: guidance,
+      assistantMessage: guidance,
       providerUsed: 'demo',
       isDemoResponse: false,
     };

@@ -61,7 +61,7 @@ export function MultiSelectDropdown({
             <span className="text-[#56645C]">{label}: All</span>
           ) : (
             <span>
-              {label}: <strong className="text-[#074742]">{selected.length}</strong>
+              {label}: <strong className="text-[#0F766E]">{selected.length}</strong>
             </span>
           )}
         </span>
@@ -112,14 +112,14 @@ export function MultiSelectDropdown({
                   <label
                     key={opt}
                     className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[13px] ${
-                      checked ? 'bg-[#E2F0ED] text-[#074742] font-medium' : 'text-[#0F2321] hover:bg-[#EEF4F2]'
+                      checked ? 'bg-[#E6F4F1] text-[#0F766E] font-medium' : 'text-[#162624] hover:bg-[#F3F6F5]'
                     }`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
                       onChange={() => toggleOption(opt)}
-                      className="accent-[#074742] rounded"
+                      className="accent-[#0F766E] rounded"
                     />
                     <span className="truncate">{opt}</span>
                   </label>

@@ -86,6 +86,46 @@ export function detectSpokenLanguage(
   return 'en';
 }
 
+/**
+ * Sticky bilingual conversation language resolver:
+ * - Even ONE Tamil/Tanglish word immediately switches to 'ta' (Tamil script + English words).
+ * - If the user was previously in Tamil ('ta') and switches to short English phrases
+ *   like "go ahead" or "do it", stay in 'ta' until 3 consecutive English-only messages occur.
+ */
+export function resolveStickyConversationLanguage(params: {
+  currentText: string;
+  currentDetected: SpokenLanguage;
+  recentUserMessages: Array<{
+    content: string;
+    voiceMeta?: { spokenLanguage?: SpokenLanguage };
+  }>;
+}): SpokenLanguage {
+  if (params.currentDetected === 'ta' || detectSpokenLanguage(params.currentText) === 'ta') {
+    return 'ta';
+  }
+
+  const userTurns = params.recentUserMessages || [];
+  let hasPriorTamil = false;
+  let consecutiveEn = 1; // count current English turn
+
+  for (let i = userTurns.length - 1; i >= 0; i -= 1) {
+    const turn = userTurns[i];
+    const turnLang =
+      turn.voiceMeta?.spokenLanguage || detectSpokenLanguage(turn.content || '');
+    if (turnLang === 'ta') {
+      hasPriorTamil = true;
+      break;
+    }
+    consecutiveEn += 1;
+  }
+
+  if (!hasPriorTamil) {
+    return 'en';
+  }
+
+  return consecutiveEn >= 3 ? 'en' : 'ta';
+}
+
 async function transcribeWithGeminiAudio(
   audioBase64: string,
   mimeType: string,
@@ -273,10 +313,11 @@ Rules:
 const RECIPIENT_VOICE_INTENT_SYSTEM_PROMPT = `You convert spoken hospital staff commands (Tamil, Tanglish, or Indian English) for a WhatsApp campaign recipient selector into clean English commands.
 
 Rules:
-1. Preserve ALL exact person names, initials ("initial S"), employee IDs ("60473", "MAP10001"), phone prefixes/digits ("starts from 955"), department names ("IT", "ENT", "ICU", "Nursing", "Operations"), designations, counts/ordinals ("all", "only 3", "first 3 and 6th"), dates, and times.
-2. Translate Tamil or Tanglish instructions accurately into clear imperative English, keeping "and" between multiple names (e.g., "அந்த list-ல Priya and Rajesh இவங்க 2 பேரை மட்டும் remove பண்ணுங்க" -> "Remove Priya and Rajesh from that list", "IT department-la Shreya-va thavira ellaarayum select pannunga" -> "Select all members in IT department except Shreya", "955-la start aagura number" -> "phone number starts from 955", "முதல் 3 பேரும் 6-வது ஆளும்" -> "choose the first 3 members and 6th member", "proceed pannunga" -> "proceed").
-3. Set spokenLanguage to "ta" if the original transcript contains Tamil words or Tanglish; otherwise "en".
-4. Output JSON only: {"englishCommand": string, "spokenLanguage": "en" | "ta"}.`;
+1. Preserve ALL exact person names (including single first names or last names without Mr/Ms/Mrs/Dr), initials ("initial S"), employee IDs ("60473", "MAP10001"), phone prefixes/digits ("starts from 955"), department names ("IT", "ENT", "ICU", "Nursing", "Operations"), designations, counts/ordinals ("all", "only 3", "first 3 and 6th"), dates, and times.
+2. CRITICAL TAMIL NAME CONTEXT RULE: Many Tamil staff names are also common Tamil words (e.g., சக்தி = Sakthi, செல்வம் = Selvam, மணி/மணிவேல் = Mani/Manivel, அன்பு = Anbu, அருள் = Arul, பிரியா = Priya, சத்யா = Sathya, தேவி = Devi, நித்யா = Nithya, மலர் = Malar, கவிதா = Kavitha, ஓவியா = Oviya, வெற்றி = Vetri, முருகன் = Murugan, சிவா = Siva, சுபா = Subha, கண்ணன் = Kannan, நந்தகுமார் = Nandhakumar). When used in recipient commands (select/add/remove/deselect/find/confirm/phone/number/dept/who), ALWAYS treat them as PERSON NAMES and transliterate them to English names (e.g., "சக்தியை select பண்ணு" -> "Select Sakthi", "செல்வம் phone number சொல்லு" -> "Tell me Selvam's phone number", "அன்புவை remove பண்ணு" -> "Remove Anbu") — NEVER translate them literally into English nouns like "power", "wealth", "love", "flower", or "painting"! Strip Tamil case suffixes cleanly ("சக்தியை" -> "Sakthi", "ரமேஷை" -> "Ramesh").
+3. Translate Tamil or Tanglish instructions accurately into clear imperative English, keeping "and" between multiple names (e.g., "அந்த list-ல Priya and Rajesh இவங்க 2 பேரை மட்டும் remove பண்ணுங்க" -> "Remove Priya and Rajesh from that list", "IT department-la Shreya-va thavira ellaarayum select pannunga" -> "Select all members in IT department except Shreya", "955-la start aagura number" -> "phone number starts from 955", "முதல் 3 பேரும் 6-வது ஆளும்" -> "choose the first 3 members and 6th member", "proceed pannunga" -> "proceed").
+4. Set spokenLanguage to "ta" if the original transcript contains Tamil words or Tanglish; otherwise "en".
+5. Output JSON only: {"englishCommand": string, "spokenLanguage": "en" | "ta"}.`;
 
 const VOICE_INTENT_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -393,11 +434,13 @@ export async function transcribeVoiceCommand(params: {
   };
 }
 
-const TAMIL_REPLY_SYSTEM_PROMPT = `You convert the MAPIMS campaign assistant's reply into natural, polite Tamil + English mixed speech (spoken Tamil in Tamil script mixed naturally with common English hospital/UI terms) for Sarvam Bulbul TTS.
+const TAMIL_REPLY_SYSTEM_PROMPT = `You convert the MAPIMS campaign assistant's reply into natural, polite Tamil + English mixed speech for Sarvam Chaitra TTS.
 
 Rules:
-1. ALWAYS reply in Tamil + English mixed style — write Tamil grammar/connectors in Tamil script (தமிழ் எழுத்து), while keeping natural English terms in English (e.g., "template", "WhatsApp preview", "header", "footer", "edit", "proceed", "date", "Adhiparasakthi Hospitals", "Om Sakthi").
-   Example: "உங்கள் English WhatsApp template ready ஆகிவிட்டது. Preview check பண்ணிட்டு, edit பண்ணணுமா அல்லது proceed பண்ணலாமா?"
+1. ALWAYS write ALL Tamil words in **Tamil script (தமிழ் எழுத்துக்கள்)** using natural, friendly, modern spoken Tamil slang mixed with English UI/hospital terms ("template", "WhatsApp preview", "header", "footer", "edit", "proceed", "date", "Adhiparasakthi Hospitals", "Om Sakthi").
+   - STRICTLY NO TANGLISH (romanized Tamil): NEVER write Tamil words in English letters like "pannirukkom", "pannalama", "irukku", "sollunga", "ungalukku", "namba", "paarkalam".
+   - Good: "சூப்பர், உங்கள் English WhatsApp template ரெடி ஆயிடுச்சு! Preview check பண்ணிட்டு, edit பண்ணணுமா இல்ல proceed பண்ணிடலாமா?"
+   - Bad (NEVER do this): "Ungal English WhatsApp template ready aayiduchu. Preview check pannitu edit pannanuma?"
 2. Do NOT mention recipients or recipient selection in template chat replies.
 3. Always ask briefly if they want any edits or to proceed when awaitingConfirmation is true. Keep it warm, crisp, and under 240 characters.
 4. Output JSON only: {"spokenText": string}.`;

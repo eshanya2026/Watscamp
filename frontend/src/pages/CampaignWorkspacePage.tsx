@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
@@ -12,13 +13,16 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  FileText,
   MessageSquare,
   Mic,
+  Paperclip,
   Pencil,
   RotateCcw,
   Search,
   Sparkles,
   Square,
+  Upload,
   UserRound,
   Volume2,
   X,
@@ -233,6 +237,13 @@ export function CampaignWorkspacePage() {
   const [advancingToRecipients, setAdvancingToRecipients] = useState(false);
   const [approvalAlertOpen, setApprovalAlertOpen] = useState(false);
   const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
+  const [showSelectedOnly, setShowSelectedOnly] = useState(false);
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadSelectedFile, setUploadSelectedFile] = useState<File | null>(null);
+  const [uploadUrlInput, setUploadUrlInput] = useState('');
+  const [uploadError, setUploadError] = useState('');
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const idempotencyKeyRef = useRef<string>(`idem_${crypto.randomUUID()}`);
   const prevTmplStatusRef = useRef<string | undefined>(undefined);
   const notifiedTemplateRef = useRef<string | undefined>(undefined);
@@ -348,10 +359,19 @@ export function CampaignWorkspacePage() {
     }
   }, [composerText]);
 
+  const selectedIdsKey = showSelectedOnly ? (draft?.selectedEmployeeIds || []).join(',') : '';
+
   // Reset pagination on filter changes
   useEffect(() => {
     setPage(1);
-  }, [search, departments, designations]);
+  }, [search, departments, designations, showSelectedOnly]);
+
+  // Turn off selected-only view automatically when selection becomes empty
+  useEffect(() => {
+    if (showSelectedOnly && draft && draft.selectedEmployeeIds.length === 0) {
+      setShowSelectedOnly(false);
+    }
+  }, [showSelectedOnly, draft?.selectedEmployeeIds.length]);
 
   // Load directory rows when in recipients step
   useEffect(() => {
@@ -360,18 +380,38 @@ export function CampaignWorkspacePage() {
     async function loadEmps() {
       setLoadingEmployees(true);
       try {
-        const qs = new URLSearchParams();
-        qs.set('page', String(page));
-        qs.set('pageSize', '50');
-        if (search.trim()) qs.set('search', search.trim());
-        if (departments.length > 0) qs.set('departments', departments.join(','));
-        if (designations.length > 0) qs.set('designations', designations.join(','));
-
-        const res = await apiFetch<{
+        let res: {
           items: EmployeeRecord[];
           pagination: { totalMatching: number; totalPages: number };
           facets: { departments: string[]; designations: string[] };
-        }>(`/employees?${qs.toString()}`);
+        };
+
+        if (showSelectedOnly) {
+          res = await apiFetch('/employees/by-ids', {
+            method: 'POST',
+            body: JSON.stringify({
+              employeeIds: draft?.selectedEmployeeIds || [],
+              page,
+              pageSize: 50,
+              search: search.trim(),
+              departments,
+              designations,
+            }),
+          });
+        } else {
+          const qs = new URLSearchParams();
+          qs.set('page', String(page));
+          qs.set('pageSize', '50');
+          if (search.trim()) qs.set('search', search.trim());
+          if (departments.length > 0) qs.set('departments', departments.join(','));
+          if (designations.length > 0) qs.set('designations', designations.join(','));
+
+          res = await apiFetch<{
+            items: EmployeeRecord[];
+            pagination: { totalMatching: number; totalPages: number };
+            facets: { departments: string[]; designations: string[] };
+          }>(`/employees?${qs.toString()}`);
+        }
 
         if (!active) return;
         setEmployees(res.items);
@@ -391,7 +431,7 @@ export function CampaignWorkspacePage() {
     return () => {
       active = false;
     };
-  }, [draft?.step, page, search, departments, designations]);
+  }, [draft?.step, page, search, departments, designations, showSelectedOnly, selectedIdsKey]);
 
   // Validate audience & outside-filter count whenever selectedEmployeeIds or filters change
   useEffect(() => {
@@ -627,6 +667,13 @@ export function CampaignWorkspacePage() {
       return;
     }
 
+    if (action === 'request_upload') {
+      setUploadError('');
+      setUploadSelectedFile(null);
+      setUploadUrlInput('');
+      setUploadModalOpen(true);
+    }
+
     if (nextDraft.step !== prevStep) {
       withViewTransition(() => setDraft(nextDraft));
     } else {
@@ -661,7 +708,7 @@ export function CampaignWorkspacePage() {
 
     try {
       const res = await apiFetch<{
-        action: 'draft' | 'question' | 'advance_to_recipients' | 'show_versions' | 'restore_version';
+        action: 'draft' | 'question' | 'advance_to_recipients' | 'show_versions' | 'restore_version' | 'request_upload';
         draft: CampaignDraft;
       }>(`/drafts/${draft.draftId}/chat`, {
         method: 'POST',
@@ -694,6 +741,145 @@ export function CampaignWorkspacePage() {
       setErrorBanner(err instanceof Error ? err.message : 'Draft generation failed.');
     } finally {
       setAiPending(false);
+    }
+  }
+
+  function openUploadModal() {
+    setUploadError('');
+    setUploadSelectedFile(null);
+    setUploadUrlInput('');
+    setUploadModalOpen(true);
+  }
+
+  async function handleUploadSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!draft || uploadBusy) return;
+    if (!uploadSelectedFile && !uploadUrlInput.trim()) {
+      setUploadError('Please choose a file from your computer or paste an online file URL.');
+      return;
+    }
+
+    setUploadBusy(true);
+    setUploadError('');
+    try {
+      let body: Record<string, unknown>;
+      if (uploadSelectedFile) {
+        if (uploadSelectedFile.size > 18 * 1024 * 1024) {
+          setUploadError('File size must be 18 MB or less.');
+          setUploadBusy(false);
+          return;
+        }
+        const fileBase64 = await blobToBase64(uploadSelectedFile);
+        body = {
+          fileName: uploadSelectedFile.name,
+          mimeType: uploadSelectedFile.type || 'application/octet-stream',
+          fileBase64,
+        };
+      } else {
+        body = { url: uploadUrlInput.trim() };
+      }
+
+      const res = await apiFetch<{ draft: CampaignDraft }>(`/drafts/${draft.draftId}/upload-media`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      setDraft(res.draft);
+      latestRevisionRef.current = res.draft.canonicalRevision;
+      setSaveState('saved');
+      setUploadModalOpen(false);
+      setUploadSelectedFile(null);
+      setUploadUrlInput('');
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Unable to upload and analyze file.');
+    } finally {
+      setUploadBusy(false);
+    }
+  }
+
+  async function handleCancelUploadModal() {
+    setUploadModalOpen(false);
+    setUploadError('');
+    if (!draft) return;
+    try {
+      const res = await apiFetch<{ draft: CampaignDraft }>(`/drafts/${draft.draftId}/cancel-upload`, {
+        method: 'POST',
+      });
+      setDraft(res.draft);
+    } catch {
+      // Non-fatal if cancel message fails to persist
+    }
+  }
+
+  async function handleResolveMediaReview(decision: 'attach' | 'reject') {
+    if (!draft || aiPending) return;
+    setAiPending(true);
+    try {
+      const res = await apiFetch<{ draft: CampaignDraft }>(`/drafts/${draft.draftId}/resolve-media-review`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      setDraft(res.draft);
+      latestRevisionRef.current = res.draft.canonicalRevision;
+      if (decision === 'reject') {
+        openUploadModal();
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to update file review.');
+    } finally {
+      setAiPending(false);
+    }
+  }
+
+  async function handleResolveUrlWarning(decision: 'keep' | 'adjust') {
+    if (!draft || aiPending) return;
+    setAiPending(true);
+    try {
+      const res = await apiFetch<{ draft: CampaignDraft }>(`/drafts/${draft.draftId}/resolve-url-warning`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      setDraft(res.draft);
+      latestRevisionRef.current = res.draft.canonicalRevision;
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to update URL preference.');
+    } finally {
+      setAiPending(false);
+    }
+  }
+
+  async function handleResolveMediaReminder(decision: 'upload' | 'skip') {
+    if (!draft || aiPending) return;
+    setAiPending(true);
+    try {
+      const res = await apiFetch<{ action: string; draft: CampaignDraft }>(
+        `/drafts/${draft.draftId}/resolve-media-reminder`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ decision }),
+        }
+      );
+      setDraft(res.draft);
+      latestRevisionRef.current = res.draft.canonicalRevision;
+      if (decision === 'upload' || res.action === 'request_upload') {
+        openUploadModal();
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to continue.');
+    } finally {
+      setAiPending(false);
+    }
+  }
+
+  async function handleRemoveMediaAttachment() {
+    if (!draft) return;
+    try {
+      const res = await apiFetch<{ draft: CampaignDraft }>(`/drafts/${draft.draftId}/media`, {
+        method: 'DELETE',
+      });
+      setDraft(res.draft);
+      latestRevisionRef.current = res.draft.canonicalRevision;
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to remove attached file.');
     }
   }
 
@@ -1481,6 +1667,7 @@ export function CampaignWorkspacePage() {
     heading: draft.heading,
     body: draft.body,
     footer: draft.footer,
+    mediaAttachment: draft.mediaAttachment || null,
     templateMode: draft.templateMode,
     lockedHeader: draft.lockedHeader,
     lockedBodyPrefix: draft.lockedBodyPrefix,
@@ -1724,6 +1911,95 @@ export function CampaignWorkspacePage() {
                   </div>
                 )}
               </div>
+            ) : msg.role === 'assistant' && msg.uploadPrompt ? (
+              <div className="space-y-2">
+                <Bubble role="assistant">{msg.content}</Bubble>
+                {!msg.uploadPrompt.dismissed && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={openUploadModal}
+                      className="btn-primary h-8 px-3 text-[12.5px]"
+                    >
+                      <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                      Open file upload
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : msg.role === 'assistant' && msg.mediaReviewOffer ? (
+              <div className="space-y-2">
+                <Bubble role="assistant">{msg.content}</Bubble>
+                {!msg.mediaReviewOffer.resolved && draft.pendingMediaReview && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={aiPending}
+                      onClick={() => void handleResolveMediaReview('attach')}
+                      className="btn-primary h-8 px-3 text-[12.5px]"
+                    >
+                      Attach anyway
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiPending}
+                      onClick={() => void handleResolveMediaReview('reject')}
+                      className="btn-secondary h-8 px-3 text-[12.5px]"
+                    >
+                      Upload different file
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : msg.role === 'assistant' && msg.urlWarningOffer ? (
+              <div className="space-y-2">
+                <Bubble role="assistant">{msg.content}</Bubble>
+                {!msg.urlWarningOffer.resolved && draft.pendingUrlWarning && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={aiPending}
+                      onClick={() => void handleResolveUrlWarning('adjust')}
+                      className="btn-primary h-8 px-3 text-[12.5px]"
+                    >
+                      Adjust for 100% Utility delivery
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiPending}
+                      onClick={() => void handleResolveUrlWarning('keep')}
+                      className="btn-secondary h-8 px-3 text-[12.5px]"
+                    >
+                      Keep link &amp; proceed
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : msg.role === 'assistant' && msg.mediaReminderOffer ? (
+              <div className="space-y-2">
+                <Bubble role="assistant">{msg.content}</Bubble>
+                {!msg.mediaReminderOffer.resolved && draft.pendingMediaReminder && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={aiPending}
+                      onClick={() => void handleResolveMediaReminder('upload')}
+                      className="btn-primary h-8 px-3 text-[12.5px]"
+                    >
+                      <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                      Upload file now
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiPending}
+                      onClick={() => void handleResolveMediaReminder('skip')}
+                      className="btn-secondary h-8 px-3 text-[12.5px]"
+                    >
+                      Continue without file
+                    </button>
+                  </div>
+                )}
+              </div>
             ) : msg.role === 'assistant' && idx === lastAssistantIdx && hasDraftMessage && draft.awaitingConfirmation ? (
               <>
                 <Bubble role="assistant">
@@ -1841,6 +2117,26 @@ export function CampaignWorkspacePage() {
         }}
         className="shrink-0 px-3 pb-3 pt-2 md:px-6 md:pb-5 border-t border-[#EBF0EB] bg-[#F7F8F5]/60"
       >
+        {draft.mediaAttachment && (
+          <div className="mb-2 rounded-xl border border-[#C5DDD7] bg-[#F4FAF8] px-3 py-2 flex items-center justify-between gap-2 text-[12.5px]">
+            <div className="flex items-center gap-2 min-w-0">
+              <FileText className="w-4 h-4 text-[#074742] shrink-0" aria-hidden="true" />
+              <span className="font-medium text-[#0F2321] truncate">{draft.mediaAttachment.fileName}</span>
+              <span className="text-[11px] px-1.5 py-0.5 rounded bg-white border border-[#C5DDD7] text-[#074742] uppercase shrink-0">
+                {draft.mediaAttachment.kind}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleRemoveMediaAttachment()}
+              className="text-[#56645C] hover:text-[#A73535] p-1 rounded-lg"
+              title="Remove attached file"
+              aria-label="Remove attached file"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {recordingState === 'recording' ? (
           <div className="field flex items-center justify-between gap-3 px-3.5 py-2 border-[#B43838]/40 bg-[#FDF0F0]/55">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -1893,6 +2189,16 @@ export function CampaignWorkspacePage() {
             />
             <button
               type="button"
+              onClick={openUploadModal}
+              disabled={aiPending || recordingState !== 'idle'}
+              aria-label="Attach PDF, image, video, or file"
+              title="Upload PDF, image, video, or document"
+              className="btn-secondary w-10 h-10 p-0 shrink-0 rounded-xl border-[#CDDDD9] text-[#074742] hover:bg-[#E2F0ED] disabled:opacity-45"
+            >
+              <Paperclip className="w-[18px] h-[18px]" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
               onClick={() => void handleStartVoiceRecording('template')}
               disabled={aiPending || recordingState !== 'idle'}
               aria-label="Speak voice message"
@@ -1943,6 +2249,125 @@ export function CampaignWorkspacePage() {
     </section>
   );
 
+  const uploadModal = uploadModalOpen ? (
+    <div
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="upload-media-modal-title"
+    >
+      <div className="bg-white rounded-2xl border border-[#DCE3DD] shadow-2xl w-full max-w-[500px] overflow-hidden anim-rise">
+        <div className="px-5 py-4 border-b border-[#DCE3DD] flex items-center justify-between gap-3 bg-[#F7F9F8]">
+          <div className="flex items-center gap-2.5">
+            <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#094D47] to-[#032623] text-[#5EEAD4] flex items-center justify-center shadow-sm">
+              <Upload className="w-4 h-4" aria-hidden="true" />
+            </span>
+            <div>
+              <h3 id="upload-media-modal-title" className="text-[16px] font-semibold text-[#0F2321]">
+                Upload file for Utility template
+              </h3>
+              <p className="text-[12px] text-[#56645C]">
+                PDF, Image, Video, or Document — AI will read &amp; verify it before attaching
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCancelUploadModal()}
+            aria-label="Cancel upload"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#56645C] hover:bg-[#EBF0EB]"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleUploadSubmit(e)} className="p-5 space-y-4">
+          <div
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              const dropped = e.dataTransfer.files?.[0];
+              if (dropped) {
+                setUploadSelectedFile(dropped);
+                setUploadError('');
+              }
+            }}
+            className="rounded-xl border-2 border-dashed border-[#A6CBC4] bg-[#F4FAF8] p-5 text-center space-y-2.5"
+          >
+            <input
+              ref={uploadInputRef}
+              type="file"
+              accept="*/*"
+              className="hidden"
+              onChange={(e) => {
+                const picked = e.target.files?.[0] || null;
+                setUploadSelectedFile(picked);
+                setUploadError('');
+              }}
+            />
+            <div className="text-[13.5px] font-medium text-[#0F2321]">
+              {uploadSelectedFile
+                ? `Selected: ${uploadSelectedFile.name} (${Math.max(1, Math.round(uploadSelectedFile.size / 1024))} KB)`
+                : 'Drag & drop any file here, or browse from Downloads / Desktop'}
+            </div>
+            <p className="text-[12px] text-[#56645C]">
+              Supports PDF, PNG/JPG, MP4 video, Word, Excel, or text files (up to 18 MB).
+            </p>
+            <button
+              type="button"
+              onClick={() => uploadInputRef.current?.click()}
+              className="btn-secondary h-9 px-4 text-[13px]"
+            >
+              Browse file from computer
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="upload-online-url" className="block text-[12.5px] font-medium text-[#56645C]">
+              Or paste an online file URL (PDF / image / video link)
+            </label>
+            <input
+              id="upload-online-url"
+              type="url"
+              value={uploadUrlInput}
+              onChange={(e) => {
+                setUploadUrlInput(e.target.value);
+                setUploadError('');
+              }}
+              placeholder="https://example.com/hospital-circular.pdf"
+              className="field w-full h-10 px-3 text-[13.5px]"
+            />
+          </div>
+
+          {uploadError && (
+            <div className="rounded-xl bg-[#FDF0F0] border border-[#EBC7C7] px-3 py-2 text-[12.5px] text-[#A73535] flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{uploadError}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#EBF0EB]">
+            <button
+              type="button"
+              disabled={uploadBusy}
+              onClick={() => void handleCancelUploadModal()}
+              className="btn-secondary h-10 px-4 text-[13.5px]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={uploadBusy || (!uploadSelectedFile && !uploadUrlInput.trim())}
+              className="btn-primary h-10 px-5 text-[13.5px] disabled:opacity-50"
+            >
+              {uploadBusy ? 'Reading & analyzing…' : 'Upload & Analyze'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  ) : null;
+
   // STEP 1: Initial Chat-Only View (before any draft exists)
   if (draft.step === 'chat' && !hasDraftMessage) {
     return (
@@ -1951,6 +2376,7 @@ export function CampaignWorkspacePage() {
         <div className="max-w-[760px] mx-auto anim-rise">
           {chatPanel(`h-[calc(100dvh-170px)] min-h-[320px] ${workspaceHeight}`)}
         </div>
+        {uploadModal}
       </div>
     );
   }
@@ -2039,6 +2465,7 @@ export function CampaignWorkspacePage() {
             </PreviewStage>
           </div>
         </div>
+        {uploadModal}
       </div>
     );
   }
@@ -2108,9 +2535,21 @@ export function CampaignWorkspacePage() {
                 <h2 id="recipients-title" className="section-title">
                   Select recipients
                 </h2>
-                <span className="px-3.5 py-1 rounded-full bg-[#E2F0ED] border border-[#A6CBC4] shadow-xs text-[13px] font-semibold text-[#074742] tabular-nums">
-                  {draft.selectedEmployeeIds.length} selected
-                </span>
+                <button
+                  type="button"
+                  disabled={draft.selectedEmployeeIds.length === 0 && !showSelectedOnly}
+                  onClick={() => setShowSelectedOnly((prev) => !prev)}
+                  title={showSelectedOnly ? 'Show full employee directory' : 'Click to view only selected recipients'}
+                  className={`px-3.5 py-1 rounded-full border shadow-xs text-[13px] font-semibold tabular-nums transition-colors disabled:opacity-60 ${
+                    showSelectedOnly
+                      ? 'bg-[#074742] border-[#074742] text-white hover:bg-[#053531]'
+                      : 'bg-[#E2F0ED] border-[#A6CBC4] text-[#074742] hover:bg-[#D1E8E2]'
+                  }`}
+                >
+                  {showSelectedOnly
+                    ? `Showing selected (${draft.selectedEmployeeIds.length}) ×`
+                    : `${draft.selectedEmployeeIds.length} selected · View`}
+                </button>
               </div>
 
               {draft.isMessageLocked && (
@@ -2206,16 +2645,61 @@ export function CampaignWorkspacePage() {
                   </button>
                   <button
                     type="button"
+                    disabled={draft.selectedEmployeeIds.length === 0 && !showSelectedOnly}
+                    onClick={() => setShowSelectedOnly((prev) => !prev)}
+                    className={`h-8 px-3 rounded-[8px] border text-[13px] font-medium tabular-nums transition-colors disabled:opacity-50 ${
+                      showSelectedOnly
+                        ? 'bg-[#074742] border-[#074742] text-white'
+                        : 'bg-[#F3FAF8] border-[#A6CBC4] text-[#074742] hover:bg-[#E2F0ED]'
+                    }`}
+                  >
+                    {showSelectedOnly ? 'Show all staff' : `View selected (${draft.selectedEmployeeIds.length})`}
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleClearSelection}
                     className="h-8 px-3 rounded-[8px] text-[13px] font-medium text-[#56645C] hover:text-[#A73535] hover:bg-[#FBEFEF] transition-colors"
                   >
                     Clear selection
                   </button>
                 </div>
-                {outsideCount > 0 && (
+                {outsideCount > 0 && !showSelectedOnly && (
                   <span className="text-[12px] text-[#56645C] tabular-nums">{outsideCount} selected outside current filter</span>
                 )}
               </div>
+
+              {showSelectedOnly && audienceValidation && audienceValidation.departmentSnapshot.length > 0 && (
+                <div className="rounded-xl bg-[#F4FAF8] border border-[#C5DDD7] px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-[12.5px]">
+                  <span className="font-semibold text-[#074742]">Selected breakdown:</span>
+                  {audienceValidation.departmentSnapshot.map((dc) => (
+                    <button
+                      key={dc.department}
+                      type="button"
+                      onClick={() =>
+                        setDepartments((prev) =>
+                          prev.length === 1 && prev[0] === dc.department ? [] : [dc.department]
+                        )
+                      }
+                      className={`px-2.5 py-0.5 rounded-full border tabular-nums transition-colors ${
+                        departments.length === 1 && departments[0] === dc.department
+                          ? 'bg-[#074742] border-[#074742] text-white'
+                          : 'bg-white border-[#C5DDD7] text-[#18251F] hover:bg-[#E2F0ED]'
+                      }`}
+                    >
+                      {dc.department}: {dc.recipientCount}
+                    </button>
+                  ))}
+                  {departments.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setDepartments([])}
+                      className="text-[12px] text-[#074742] underline ml-1"
+                    >
+                      All selected depts
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="overflow-x-auto">

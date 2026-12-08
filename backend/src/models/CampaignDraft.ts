@@ -82,6 +82,33 @@ export interface RecipientPendingState {
   awaitingScheduleDateTime?: boolean;
 }
 
+export interface DraftMediaAttachment {
+  kind: 'image' | 'video' | 'document';
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  url: string;
+  source: 'upload' | 'url';
+  summary?: string;
+  isRelated?: boolean;
+  relevanceNote?: string;
+}
+
+export interface PendingMediaReview extends DraftMediaAttachment {
+  summary: string;
+  isRelated: boolean;
+  relevanceNote: string;
+}
+
+export interface PendingUrlWarning {
+  urls: string[];
+  reason: string;
+  adjustedSuggestion?: {
+    body: string;
+    summary: string;
+  };
+}
+
 export interface DraftChatMessage {
   id: string;
   role: 'assistant' | 'user';
@@ -89,6 +116,23 @@ export interface DraftChatMessage {
   createdAt: string;
   versionCards?: DraftVersionSnapshot[];
   spellingFixOffer?: PendingSpellingFix & { applied?: boolean };
+  uploadPrompt?: { acceptedHint: string; guidance?: string; dismissed?: boolean };
+  mediaReviewOffer?: {
+    fileName: string;
+    kind: string;
+    summary: string;
+    isRelated: boolean;
+    relevanceNote: string;
+    resolved?: 'attached' | 'rejected';
+  };
+  urlWarningOffer?: {
+    urls: string[];
+    reason: string;
+    resolved?: 'kept' | 'adjusted';
+  };
+  mediaReminderOffer?: {
+    resolved?: 'uploaded' | 'skipped';
+  };
   voiceMeta?: VoiceChatMeta;
 }
 
@@ -105,6 +149,10 @@ export interface ICampaignDraft extends Document {
   footer: string;
   draftVersions: DraftVersionSnapshot[];
   pendingSpellingFix?: PendingSpellingFix | null;
+  mediaAttachment?: DraftMediaAttachment | null;
+  pendingMediaReview?: PendingMediaReview | null;
+  pendingUrlWarning?: PendingUrlWarning | null;
+  pendingMediaReminder?: boolean;
   templateMode: TemplateMode;
   fixedTemplateName?: string;
   lockedHeader?: string;
@@ -168,6 +216,10 @@ const CampaignDraftSchema = new Schema<ICampaignDraft>(
       },
     ],
     pendingSpellingFix: { type: Schema.Types.Mixed, default: null },
+    mediaAttachment: { type: Schema.Types.Mixed, default: null },
+    pendingMediaReview: { type: Schema.Types.Mixed, default: null },
+    pendingUrlWarning: { type: Schema.Types.Mixed, default: null },
+    pendingMediaReminder: { type: Boolean, default: false },
     templateMode: { type: String, enum: ['dynamic', 'fixed'], default: 'dynamic' },
     fixedTemplateName: { type: String },
     lockedHeader: { type: String },
@@ -191,6 +243,10 @@ const CampaignDraftSchema = new Schema<ICampaignDraft>(
         createdAt: { type: String, required: true },
         versionCards: { type: Schema.Types.Mixed },
         spellingFixOffer: { type: Schema.Types.Mixed },
+        uploadPrompt: { type: Schema.Types.Mixed },
+        mediaReviewOffer: { type: Schema.Types.Mixed },
+        urlWarningOffer: { type: Schema.Types.Mixed },
+        mediaReminderOffer: { type: Schema.Types.Mixed },
         voiceMeta: { type: Schema.Types.Mixed },
       },
     ],

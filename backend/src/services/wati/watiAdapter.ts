@@ -44,6 +44,11 @@ export interface TemplateSubmissionInput {
   footer: string;
   templateMode: 'dynamic' | 'fixed';
   fixedTemplateName?: string;
+  mediaAttachment?: {
+    kind: 'image' | 'video' | 'document';
+    fileName: string;
+    url: string;
+  } | null;
   parameters?: Array<{ name: string; value: string }>;
   demoSimulatePending?: boolean;
   demoApprovalDelayMs?: number;
@@ -66,6 +71,7 @@ export function computeMessageContentHash(input: {
   heading: string;
   body: string;
   footer: string;
+  mediaAttachment?: { kind: string; url: string } | null;
 }): string {
   const canonical = JSON.stringify({
     templateMode: input.templateMode,
@@ -74,6 +80,9 @@ export function computeMessageContentHash(input: {
     heading: input.heading.trim(),
     body: input.body.trim(),
     footer: input.footer.trim(),
+    ...(input.mediaAttachment?.url
+      ? { mediaKind: input.mediaAttachment.kind, mediaUrl: input.mediaAttachment.url }
+      : {}),
     ...(input.templateMode === 'dynamic' && [input.prefix || '', input.heading, input.body, input.footer].some(hasInlineFormatting)
       ? { inlineFormatting: 1 }
       : {}),
@@ -440,6 +449,8 @@ export class WatiAdapter {
     }
 
     const { header, body, footer } = buildWhatsAppTemplateText(input);
+    const hasMediaHeader = Boolean(input.mediaAttachment?.url);
+    const effectiveBody = hasMediaHeader && header ? `${header}\n\n${body}` : body;
 
     const payload: Record<string, unknown> = {
       type: 'template',
@@ -447,12 +458,18 @@ export class WatiAdapter {
       category: FIXED_TEMPLATE_CATEGORY,
       subCategory: 'STANDARD',
       language: 'en',
-      body,
+      body: effectiveBody,
       buttonsType: 'NONE',
       buttons: [],
       customParams: [],
     };
-    if (header) {
+    if (hasMediaHeader && input.mediaAttachment) {
+      payload.header = {
+        type: input.mediaAttachment.kind.toUpperCase(),
+        mediaHeaderId: input.mediaAttachment.url,
+        link: input.mediaAttachment.url,
+      };
+    } else if (header) {
       payload.header = { type: 'TEXT', text: header };
     }
     if (footer) {

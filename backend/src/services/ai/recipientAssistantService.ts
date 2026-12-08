@@ -122,9 +122,9 @@ Rules:
 5. "select all Staff Nurses" or "select Staff Nurse in Nursing" -> op: "select_department" (if department given) or op: "select_members" (if no department), with designations: [best match(es) from knownDesignations].
 6. "choose the first 3 members and 6th member" / "select 1, 2, 3 and 6" -> op: "select_members", department: activeDepartmentFocus (or mentioned dept), ordinals: [1, 2, 3, 6].
 7. "select numbers 1 to 10" / "select 1-35, 46-57" -> op: "select_members", rangeExpression: "1-35,46-57".
-8. "select Aarav and Bhavani" / "select Oviya Darshini, I don't know her department" / "add Rajesh across all departments" -> op: "select_members", names: ["Aarav", "Bhavani"] (ALWAYS split multiple names into separate array elements!). When the user says they don't know the department, OMIT department so all departments are searched — NEVER return "status_summary" when a person name is given to select!
+8. "select Aarav and Bhavani" / "select Sakthi" / "select Selvam" / "select Rasankam" / "select Oviya Darshini, I don't know her department" -> op: "select_members", names: ["Aarav", "Bhavani"] (ALWAYS split multiple names into separate array elements!). Support first-name-only, last-name-only, or partial names without Mr/Ms/Mrs/Dr. Even if the user just types/says a bare name (like "Sakthi") when NOT answering a disambiguation or question, treat it as op: "select_members". When the user says they don't know the department, OMIT department so all departments are searched — NEVER return "status_summary" when a person name is given to select!
 9. "show ENT list" / "show the list" / "list members in IT" -> op: "show_department_list", department: best match or activeDepartmentFocus.
-10. "how many selected" / "which departments are selected" / "show summary" -> op: "status_summary" (ONLY when no person is being selected, deselected, or looked up!).
+10. "how many selected" / "which departments are selected" / "show summary" -> op: "status_summary" (ONLY when no person is being selected, deselected, or looked up! NEVER use "status_summary" if the user says "I want to select <name> but I don't know which department" — that MUST be "select_members"!).
 11. If the user asks WHY the count changed, WHO was removed/excluded/missing, WHAT changed, OR asks to CHECK / CONFIRM / TELL / FIND any staff member's phone number, department, designation, employee ID, or details (e.g., "tell me Shreya's phone number", "confirm Rajesh's department and number", "what is 60473's designation?", "why 37 instead of 39?") -> ALWAYS return op: "question" (NEVER "select_members" or "status_summary" unless they explicitly ask to select/add/remove!).
 12. "deselect Nadtha Kumar" / "remove Priya and Rajesh from that list" -> op: "deselect_members", names: ["Priya", "Rajesh"] (ALWAYS split multiple names into separate array elements, stripping filler words like "only", "from that list", "these 2 people"!). Include department only if explicitly named.
 13. "I want to select one more department too" / "add another department" -> op: "ask_add_more".
@@ -136,17 +136,22 @@ Rules:
 19. Never invent employee IDs or counts; only extract the intent and identifiers. Output valid JSON only.`;
 
 const TAMIL_RECIPIENT_TRANSLATE_PROMPT = `Translate the hospital administrator's Tamil or Tanglish recipient-selection command into clear, concise imperative English.
-Preserve ALL exact names, initials, employee IDs, phone digits, department names ("IT", "ENT", "ICU", "Nursing", "Operations"), designations, numbers ("first 3", "6th"), dates, and times.
+Preserve ALL exact names (including single first names or last names without Mr/Ms/Mrs/Dr), initials, employee IDs, phone digits, department names ("IT", "ENT", "ICU", "Nursing", "Operations"), designations, numbers ("first 3", "6th"), dates, and times.
+CRITICAL TAMIL NAME CONTEXT RULE: Tamil words like சக்தி (Sakthi), செல்வம் (Selvam), மணி/மணிவேல் (Mani/Manivel), அன்பு (Anbu), அருள் (Arul), பிரியா (Priya), சத்யா (Sathya), தேவி (Devi), நித்யா (Nithya), மலர் (Malar), கவிதா (Kavitha), ஓவியா (Oviya), வெற்றி (Vetri), முருகன் (Murugan), சிவா (Siva), சுபா (Subha), கண்ணன் (Kannan) are PERSON NAMES in recipient commands — ALWAYS transliterate them as person names ("Sakthi", "Selvam", "Anbu", "Malar", "Oviya") and strip case suffixes ("சக்தியை" -> "Sakthi"), NEVER translate them literally as "power", "wealth", "love", "flower", or "painting"!
 For multi-person commands like "அந்த list-ல Priya and Rajesh இவங்க 2 பேரை மட்டும் remove பண்ணுங்க", translate cleanly as "Remove Priya and Rajesh from that list" (keep "and" between names).
 For compound exclusion commands like "Sethu Madhavan-ஐ மட்டும் deselect பண்ணிட்டு, மீதி HR department-ல இருக்க எல்லாரையும் select பண்ணு", translate cleanly as "Select HR department except Sethu Madhavan".
 If the user wants to select someone but says they don't know their department (e.g. "Oviya Darshini-ன்றவங்கள select பண்ணோம். But அவங்க எந்த department-ன்னு தெரியல"), translate cleanly as "Select Oviya Darshini across all departments".
 Output JSON only: {"englishCommand": string}.`;
 
-const TAMIL_RECIPIENT_REPLY_PROMPT = `Convert the MAPIMS recipient-selection assistant reply into natural, polite, human-like Tamil + English mixed speech (spoken Tamil in Tamil script mixed with natural English UI/hospital terms like "select", "deselect", "remove", "department", "member", "list", "proceed", "schedule", "Live Monitor").
+const TAMIL_RECIPIENT_REPLY_PROMPT = `Convert the MAPIMS recipient-selection assistant reply into natural, polite, human-like Tamil + English mixed speech for Sarvam Chaitra TTS.
 STRICT RULES:
-1. Preserve ALL exact numbers, counts (like "39 → 37" or "5 + 7 = 12"), full phone numbers (like "+919842323330"), employee names, employee IDs, designations, reasons, and department names accurately — NEVER mask or alter phone numbers.
-2. Translate ONLY what is stated in the input reply — NEVER invent extra advice or contradict the input (e.g., never tell the user to check the list and select someone unless the input explicitly says so).
-3. Keep it clear, warm, and conversational (under 550 characters, or up to 800 characters when listing multiple matching candidates across departments — never drop candidate names, departments, or employee IDs!). Output JSON only: {"spokenText": string}.`;
+1. ALWAYS write ALL Tamil words in **Tamil script (தமிழ் எழுத்துக்கள்)** using natural, friendly, modern spoken Tamil slang (e.g. "சூப்பர்", "சரிங்க", "சேர்த்துட்டேன்", "பண்ணிடலாம்", "கொஞ்சம் சொல்லுங்க") mixed naturally with English UI/hospital words ("select", "deselect", "remove", "department", "members", "list", "proceed", "schedule", "Live Monitor", employee names, and department names).
+   - STRICTLY NO TANGLISH (romanized Tamil): NEVER write Tamil words in English letters like "pannirukkom", "pannalama", "irukanga", "sollunga", "ungalukku", "namba", "keela", "paarkalam", "perum", "avan", "ivanga".
+   - Good: "சரிங்க, Sakthi பெயர்ல 11 members Nephrology, Cardiology, Information Technology மாதிரி departments-ல இருக்காங்க. எந்த department-ன்னு சொல்லுங்க, இல்லனா கீழ tap பண்ணுங்க!"
+   - Bad (NEVER do this): "Sakthi-nu search pannapo 11 members irukanga. Enga department sollunga."
+2. Preserve ALL exact numbers, counts (like "39 → 37" or "5 + 7 = 12"), full phone numbers (like "+919842323330"), employee names, employee IDs, designations, reasons, and department names accurately — NEVER mask or alter phone numbers.
+3. Translate ONLY what is stated in the input reply — NEVER invent extra advice or contradict the input.
+4. Keep it simple, warm, and easy for a non-technical user to understand (under 360 characters). Output JSON only: {"spokenText": string}.`;
 
 const RECIPIENT_QUESTION_PROMPT = `You are the MAPIMS APH Connect Recipient Assistant helping a hospital administrator.
 Answer the administrator's question directly, warmly, and clearly like a helpful human colleague.
@@ -800,6 +805,29 @@ function tryDeterministicRecipientPlan(
     };
   }
 
+  // 11. Select specific member(s) when user says they don't know the department
+  // (e.g. "Okay, I want to select Shakti. But I don't know which department.", "Select Oviya Darshini across all departments")
+  if (
+    !detectedDept &&
+    !/\b(?:deselect|remove|unselect|exclude|drop)\b/i.test(lower) &&
+    /\b(?:select|add|pick|choose)\b/i.test(lower) &&
+    (/\b(?:don'?t|do\s+not|not)\s+know\b.*\b(?:department|dept)\b/i.test(lower) ||
+      /\b(?:across\s+all|any)\s+departments?\b/i.test(lower))
+  ) {
+    const unknownDeptMatch = s.match(
+      /(?:select|add|pick|choose)\s+([a-z][a-z\s.'-]{1,45}?)(?:\s*(?:,|\.|!|\?|but|though|however|across|from\s+any|i\s+don'?t|and\s+i\s+don'?t).*)$/i
+    );
+    if (unknownDeptMatch) {
+      const cleanedNames = splitMemberQueries([unknownDeptMatch[1]]);
+      if (cleanedNames.length > 0 && !cleanedNames.every(isPronounReference)) {
+        return {
+          op: 'select_members',
+          names: cleanedNames,
+        };
+      }
+    }
+  }
+
   return null;
 }
 
@@ -838,14 +866,17 @@ function toCandidateOption(emp: IEmployee, positionInDept?: number): RecipientCa
 }
 
 function formatCandidateListText(candidates: IEmployee[]): string {
-  return candidates
-    .slice(0, 8)
-    .map((c, idx) => {
-      const { localDigits } = getPhoneVariants(c);
-      const prefix3 = localDigits.slice(0, 3);
-      return `${idx + 1}. ${c.name} (${c.employeeId}, ${c.department} — ${c.designation}, phone ${prefix3}…${localDigits.slice(-2) || ''})`;
-    })
-    .join('; ') + (candidates.length > 8 ? `; and ${candidates.length - 8} more` : '');
+  if (candidates.length <= 3) {
+    return candidates.map((c) => `${c.name} (${c.department})`).join(', ');
+  }
+  const uniqueDepts = Array.from(new Set(candidates.map((c) => c.department).filter(Boolean)));
+  if (uniqueDepts.length <= 1) {
+    const sampleNames = candidates.slice(0, 3).map((c) => c.name).join(', ');
+    return `in ${uniqueDepts[0] || 'the directory'} (including ${sampleNames})`;
+  }
+  const deptSample = uniqueDepts.slice(0, 4).join(', ');
+  const moreNote = uniqueDepts.length > 4 ? ', and more' : '';
+  return `across departments like ${deptSample}${moreNote}`;
 }
 
 async function computeSelectionSummary(selectedIds: string[]): Promise<{
@@ -1281,16 +1312,32 @@ export async function processRecipientAssistantCommand(params: {
   }
 
   if (!plan) {
-    // Check if the user typed/spoke a bare employee name or department name
+    // Check if the user typed/spoke a bare department name or bare employee first/last name
     const deptGuess = resolveDepartmentName(params.userMessage, knownDepartments);
     if (deptGuess) {
       plan = { op: 'select_department', department: deptGuess };
     } else {
-      plan = {
-        op: 'question',
-        reply:
-          'Tell me which department or staff members you want to select or deselect (for example: "Select all members", "Select IT department except Shreya", or "Proceed").',
-      };
+      const bareNameClean = params.userMessage.trim();
+      if (bareNameClean.length >= 3 && !/\b(?:why|who|what|how|when|where|confirm|phone|number|dept|department|designation|\?)\b/i.test(bareNameClean)) {
+        const allEligible = await EmployeeModel.find({
+          active: true,
+          consentStatus: 'Opted-In',
+          isValidNumber: true,
+        })
+          .select('employeeId selectionNumber name department designation whatsappNumber normalizedPhone maskedNumber')
+          .lean<IEmployee[]>();
+        const bareHits = matchEmployeesByIdentifier(allEligible, bareNameClean);
+        if (bareHits.length > 0) {
+          plan = { op: 'select_members', names: [bareNameClean] };
+        }
+      }
+      if (!plan) {
+        plan = {
+          op: 'question',
+          reply:
+            'Tell me which department or staff members you want to select or deselect (for example: "Select all members", "Select IT department except Shreya", or "Proceed").',
+        };
+      }
     }
   }
 
@@ -1461,7 +1508,7 @@ export async function processRecipientAssistantCommand(params: {
           listMode = 'disambiguate';
           candidateAction = 'deselect';
           departmentName = dept;
-          replyText = `I selected all ${deptDocs.length} members from ${dept}, and found ${firstAmb.matches.length} members named "${firstAmb.query}": ${formatCandidateListText(firstAmb.matches)}. Which one should I deselect? Tell me her initial, employee ID, or phone prefix (like starts from 955), or click below.`;
+          replyText = `I selected all ${deptDocs.length} members from ${dept}, and found ${firstAmb.matches.length} people named "${firstAmb.query}" (${formatCandidateListText(firstAmb.matches)}). Which one should I remove? Tell me or tap their name below.`;
           break;
         }
 
@@ -1571,7 +1618,7 @@ export async function processRecipientAssistantCommand(params: {
         candidateAction = 'select';
         departmentName = dept;
         const addedNote = added.length > 0 ? `Added ${added.map((a) => a.name).join(', ')}. ` : '';
-        replyText = `${addedNote}I found ${pendingAmb.hits.length} members matching "${pendingAmb.query}"${dept ? ` in ${dept}` : ' across departments'}: ${formatCandidateListText(pendingAmb.hits)}. Which one should I select? Tell me their department, employee ID, or click one below.`;
+        replyText = `${addedNote}I found ${pendingAmb.hits.length} people matching "${pendingAmb.query}" ${formatCandidateListText(pendingAmb.hits)}. Which one should I select? Tell me their department or tap their name below.`;
         break;
       }
 
@@ -1704,7 +1751,7 @@ export async function processRecipientAssistantCommand(params: {
         listMode = 'disambiguate';
         candidateAction = 'deselect';
         const removedNote = removed.length > 0 ? `Removed ${removed.map((r) => `${r.name} (${r.employeeId})`).join(' and ')}. ` : '';
-        replyText = `${removedNote}There are ${pendingAmb.hits.length} selected members matching "${pendingAmb.query}": ${formatCandidateListText(pendingAmb.hits)}. Which one should I remove?`;
+        replyText = `${removedNote}I found ${pendingAmb.hits.length} selected people matching "${pendingAmb.query}" ${formatCandidateListText(pendingAmb.hits)}. Which one should I remove? Tell me or tap their name below.`;
         break;
       }
 
@@ -1776,7 +1823,7 @@ export async function processRecipientAssistantCommand(params: {
         listMode = 'disambiguate';
         candidateAction = disambig.action;
         departmentName = disambig.department;
-        replyText = `I still see ${matched.length} matching members: ${formatCandidateListText(matched as unknown as IEmployee[])}. Could you narrow it down by employee ID or phone digits?`;
+        replyText = `I still found ${matched.length} people matching that (${formatCandidateListText(matched as unknown as IEmployee[])}). Which one do you want? You can also tap their name below.`;
         break;
       }
 

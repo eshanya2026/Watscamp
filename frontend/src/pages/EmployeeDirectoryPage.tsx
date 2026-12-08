@@ -164,38 +164,38 @@ export function EmployeeDirectoryPage() {
       <section className="grid grid-cols-1 sm:grid-cols-3 gap-4" aria-label="Directory summary">
         <div className="ops-card px-5 py-4 flex items-center justify-between gap-3">
           <div>
-            <div className="text-[12px] font-medium text-[#445C59]">Total in Employee Directory</div>
-            <div className="text-[22px] font-semibold text-[#0F2321] tabular-nums mt-0.5">
+            <div className="text-[12px] font-medium text-[#526663]">Total in Employee Directory</div>
+            <div className="text-[22px] font-semibold text-[#162624] tabular-nums mt-0.5">
               {totalDirectory.toLocaleString('en-IN')}
             </div>
           </div>
-          <span className="w-10 h-10 rounded-xl bg-[#E2F0ED] text-[#074742] shadow-sm flex items-center justify-center shrink-0">
+          <span className="w-10 h-10 rounded-xl bg-[#E6F4F1] text-[#0F766E] shadow-sm flex items-center justify-center shrink-0">
             <Users className="w-4.5 h-4.5" aria-hidden="true" />
           </span>
         </div>
 
         <div className="ops-card px-5 py-4 flex items-center justify-between gap-3">
           <div>
-            <div className="text-[12px] font-medium text-[#445C59]">Matching current filters</div>
-            <div className="text-[22px] font-semibold text-[#0F2321] tabular-nums mt-0.5">
+            <div className="text-[12px] font-medium text-[#526663]">Matching current filters</div>
+            <div className="text-[22px] font-semibold text-[#162624] tabular-nums mt-0.5">
               {totalMatching.toLocaleString('en-IN')}
             </div>
           </div>
-          <span className="w-10 h-10 rounded-xl bg-[#E2F0ED] text-[#074742] shadow-sm flex items-center justify-center shrink-0">
+          <span className="w-10 h-10 rounded-xl bg-[#E6F4F1] text-[#0F766E] shadow-sm flex items-center justify-center shrink-0">
             <UserCheck className="w-4.5 h-4.5" aria-hidden="true" />
           </span>
         </div>
 
         <div className="ops-card px-5 py-4 flex items-center justify-between gap-3">
           <div>
-            <div className="text-[12px] font-medium text-[#445C59]">Page eligibility breakdown</div>
-            <div className="text-[14px] font-semibold text-[#0F2321] tabular-nums mt-1">
-              <span className="text-[#074742]">{pageEligibleCount} eligible</span>
-              <span className="text-[#CDDDD9] mx-1.5">·</span>
-              <span className="text-[#445C59]">{pageExcludedCount} excluded</span>
+            <div className="text-[12px] font-medium text-[#526663]">Page eligibility breakdown</div>
+            <div className="text-[14px] font-semibold text-[#162624] tabular-nums mt-1">
+              <span className="text-[#0F766E]">{pageEligibleCount} eligible</span>
+              <span className="text-[#D8E3E0] mx-1.5">·</span>
+              <span className="text-[#526663]">{pageExcludedCount} excluded</span>
             </div>
           </div>
-          <span className="w-10 h-10 rounded-xl bg-[#E7F0EE] text-[#445C59] shadow-sm flex items-center justify-center shrink-0">
+          <span className="w-10 h-10 rounded-xl bg-[#EEF3F2] text-[#526663] shadow-sm flex items-center justify-center shrink-0">
             <UserX className="w-4.5 h-4.5" aria-hidden="true" />
           </span>
         </div>
@@ -282,7 +282,7 @@ export function EmployeeDirectoryPage() {
                 required
                 value={newPhone}
                 onChange={(e) => setNewPhone(e.target.value)}
-                placeholder="9840000001"
+                placeholder="9551382296"
                 className="field w-full h-10 px-3 text-[13px]"
               />
             </div>
@@ -416,7 +416,7 @@ export function EmployeeDirectoryPage() {
                       <div className="inline-flex items-center gap-1.5 text-[13px] text-[#18251F]">
                         <span
                           className={`w-1.5 h-1.5 rounded-full ${
-                            emp.consentStatus === 'Opted-In' ? 'bg-[#074742]' : 'bg-[#B43838]'
+                            emp.consentStatus === 'Opted-In' ? 'bg-[#0F766E]' : 'bg-[#B43838]'
                           }`}
                           aria-hidden="true"
                         />
@@ -428,7 +428,7 @@ export function EmployeeDirectoryPage() {
                         <span
                           className={`inline-flex items-center px-2.5 py-0.5 rounded-full border text-[12px] font-medium ${
                             emp.eligible
-                              ? 'bg-[#E2F0ED] text-[#074742] border-[#A6CBC4]'
+                              ? 'bg-[#E6F4F1] text-[#0F766E] border-[#B2D3CE]'
                               : 'bg-[#FDF0F0] text-[#B43838] border-[#EBC7C7]'
                           }`}
                         >
@@ -437,7 +437,7 @@ export function EmployeeDirectoryPage() {
                         <button
                           type="button"
                           onClick={() => toggleOptOut(emp)}
-                          className="text-[12px] font-medium text-[#445C59] underline hover:text-[#074742]"
+                          className="text-[12px] font-medium text-[#526663] underline hover:text-[#0F766E]"
                         >
                           {emp.consentStatus === 'Opted-In' ? 'Opt out' : 'Opt in'}
                         </button>

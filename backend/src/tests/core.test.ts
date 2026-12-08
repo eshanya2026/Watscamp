@@ -18,7 +18,13 @@ import {
 } from '../services/ai/aiService.js';
 import { applyMessageFormatting } from '../services/ai/messageFormatting.js';
 import { buildWhatsAppTemplateText, compileMessageText, computeMessageContentHash, getUtilityTemplateState } from '../services/wati/watiAdapter.js';
-import { buildMatchedSpokenReply, detectSpokenLanguage, resolveVoiceProfile, synthesizeVoiceReply } from '../services/voice/voiceService.js';
+import {
+  buildMatchedSpokenReply,
+  detectSpokenLanguage,
+  resolveStickyConversationLanguage,
+  resolveVoiceProfile,
+  synthesizeVoiceReply,
+} from '../services/voice/voiceService.js';
 import {
   matchEmployeesByIdentifier,
   parseOrdinalSelection,
@@ -334,6 +340,51 @@ test('detectSpokenLanguage identifies Tamil script, Tanglish, English, and expli
     verbaLang: 'ta',
     verbaVoice: 'female',
   });
+
+  // Sticky language: 1 or 2 English phrases keep 'ta', 3 consecutive English messages switch to 'en', 1 Tamil word switches right back
+  assert.equal(
+    resolveStickyConversationLanguage({
+      currentText: 'go ahead',
+      currentDetected: 'en',
+      recentUserMessages: [{ content: 'IT department select பண்ணு', voiceMeta: { spokenLanguage: 'ta' } }],
+    }),
+    'ta'
+  );
+  assert.equal(
+    resolveStickyConversationLanguage({
+      currentText: 'do it',
+      currentDetected: 'en',
+      recentUserMessages: [
+        { content: 'IT department select பண்ணு', voiceMeta: { spokenLanguage: 'ta' } },
+        { content: 'go ahead', voiceMeta: { spokenLanguage: 'ta' } },
+      ],
+    }),
+    'ta'
+  );
+  assert.equal(
+    resolveStickyConversationLanguage({
+      currentText: 'select nursing',
+      currentDetected: 'en',
+      recentUserMessages: [
+        { content: 'IT department select பண்ணு', voiceMeta: { spokenLanguage: 'ta' } },
+        { content: 'go ahead' },
+        { content: 'do it' },
+      ],
+    }),
+    'en'
+  );
+  assert.equal(
+    resolveStickyConversationLanguage({
+      currentText: 'சரி proceed',
+      currentDetected: 'ta',
+      recentUserMessages: [
+        { content: 'go ahead' },
+        { content: 'do it' },
+        { content: 'select nursing' },
+      ],
+    }),
+    'ta'
+  );
 });
 
 test('synthesizeVoiceReply tries Sarvam Bulbul v3 first and falls back cleanly or reports diagnostics', async () => {
@@ -562,6 +613,9 @@ test('recipient assistant resolvers handle departments, ordinals, duplicate disa
   assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Manivel Rasakkan Rasakkanam')[0]?.employeeId, '60262');
   assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Sethu Madhavan')[0]?.employeeId, '60488_REAL');
   assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Oviya Darshini')[0]?.employeeId, '60511');
+  assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Rasankam')[0]?.employeeId, '60262');
+  assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Manivel')[0]?.employeeId, '60262');
+  assert.equal(matchEmployeesByIdentifier(realLikeCandidates, 'Oviyadharshini')[0]?.employeeId, '60511');
   assert.deepEqual(splitMemberQueries(['Sethu Madhavan from HR department.']), ['Sethu Madhavan']);
 
   assert.deepEqual(splitMemberQueries(['only Priya and Rajesh from that list']), ['Priya', 'Rajesh']);
