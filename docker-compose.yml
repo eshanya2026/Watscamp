@@ -3,18 +3,74 @@ services:
     image: mongo:7
     container_name: watscamp-mongo
     restart: unless-stopped
-    command: ["mongod", "--port", "27027", "--bind_ip_all"]
+    command: ["mongod", "--port", "3022", "--bind_ip_all"]
     ports:
-      - "${MONGO_PORT:-27027}:27027"
+      - "${MONGO_PORT:-3022}:3022"
     volumes:
       - watscamp_mongo_data:/data/db
     healthcheck:
-      test: ["CMD", "mongosh", "--port", "27027", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD", "mongosh", "--port", "3022", "--eval", "db.adminCommand('ping')"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 10s
 
+  rust-dispatcher:
+    build:
+      context: .
+      dockerfile: rust-dispatcher/Dockerfile
+    container_name: watscamp-dispatcher
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      RUST_HOST: 0.0.0.0
+      RUST_PORT: 4010
+      MONGODB_URI: mongodb://mongo:3022/mapims_watscamp
+      CAMPAIGN_RULES_PATH: /app/shared/campaign-rules.json
+    ports:
+      - "4010:4010"
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: watscamp-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: 2022
+      NODE_ENV: production
+      MONGODB_URI: mongodb://mongo:3022/mapims_watscamp
+      RUST_DISPATCHER_URL: http://rust-dispatcher:4010
+      FRONTEND_ORIGIN: http://localhost:1022
+      CAMPAIGN_RULES_PATH: /app/shared/campaign-rules.json
+      EMPLOYEE_MASTER_PATH: /app/emp list/Employee List-19.11.2026.xlsx
+    ports:
+      - "2022:2022"
+    volumes:
+      - watscamp_uploads:/app/backend/uploads
+    depends_on:
+      mongo:
+        condition: service_healthy
+      rust-dispatcher:
+        condition: service_started
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: watscamp-frontend
+    restart: unless-stopped
+    ports:
+      - "1022:80"
+    depends_on:
+      - backend
+
 volumes:
   watscamp_mongo_data:
-
+  watscamp_uploads:
