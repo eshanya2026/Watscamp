@@ -35,6 +35,10 @@ export interface IRunRecipient extends Document {
   lastError?: string;
   failureCategory?: string;
   lastDeliveryPollAt?: Date;
+  /** Manual "Send again" from Reports: how many times, when, and by whom. */
+  resendCount?: number;
+  lastResentAt?: Date;
+  lastResentBy?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -71,6 +75,9 @@ const RunRecipientSchema = new Schema<IRunRecipient>(
     lastError: { type: String },
     failureCategory: { type: String },
     lastDeliveryPollAt: { type: Date },
+    resendCount: { type: Number, default: 0 },
+    lastResentAt: { type: Date },
+    lastResentBy: { type: String },
   },
   { timestamps: true }
 );

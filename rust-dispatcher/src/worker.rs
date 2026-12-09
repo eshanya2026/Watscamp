@@ -193,8 +193,59 @@ async fn tick_once(ctx: &WorkerContext) -> Result<(), mongodb::error::Error> {
     // 3. Reconcile recent live delivery milestones (DELIVERED / READ / async FAILED) even without inbound webhooks
     if !ctx.config.is_demo_mode() {
         sync_live_delivery_statuses(ctx).await?;
+        // 4. Pick up replies from WATI conversations (works even when no webhook reaches this server)
+        sync_inbound_replies(ctx).await?;
     }
 
+    Ok(())
+}
+
+/// Checks the WATI conversation of a few recently messaged recipients per tick for replies.
+/// Each recipient is checked at most once a minute, for 72 hours after their message was sent.
+async fn sync_inbound_replies(ctx: &WorkerContext) -> Result<(), mongodb::error::Error> {
+    let now = BsonDateTime::now();
+    let stale_before = BsonDateTime::from_millis(now.timestamp_millis() - 60_000);
+    let window_start = BsonDateTime::from_millis(now.timestamp_millis() - 72 * 60 * 60 * 1000);
+    let rec_coll = ctx.db.collection::<Document>("runrecipients");
+    let opts = FindOptions::builder().sort(doc! { "lastReplyPollAt": 1 }).limit(3).build();
+    let due: Vec<Document> = rec_coll
+        .find(doc! {
+            "status": { "$in": ["sent", "delivered", "read"] },
+            "sentAt": { "$gte": window_start },
+            "$or": [
+                { "lastReplyPollAt": { "$exists": false } },
+                { "lastReplyPollAt": bson::Bson::Null },
+                { "lastReplyPollAt": { "$lte": stale_before } }
+            ]
+        })
+        .with_options(opts)
+        .await?
+        .try_collect()
+        .await?;
+
+    for rec in due {
+        let Ok(rec_id) = rec.get_str("recipientRecordId") else { continue };
+        let Ok(phone) = rec.get_str("normalizedPhone") else { continue };
+        let sent_ms = rec.get_datetime("sentAt").map(|d| d.timestamp_millis()).unwrap_or(0);
+        let _ = rec_coll
+            .update_one(doc! { "recipientRecordId": rec_id }, doc! { "$set": { "lastReplyPollAt": now } })
+            .await;
+        let Some(messages) = ctx.wati.fetch_inbound_messages(phone).await else { continue };
+        for msg in messages.iter().filter(|m| m.created.timestamp_millis() > sent_ms) {
+            crate::replies::store_inbound_reply(
+                &ctx.db,
+                crate::replies::InboundReply {
+                    provider_message_id: &msg.id,
+                    phone,
+                    text: &msg.text,
+                    reply_context_id: msg.reply_context_id.as_deref(),
+                    sender_name: rec.get_str("employeeName").unwrap_or("Staff Member"),
+                    occurred_at: msg.created,
+                },
+            )
+            .await;
+        }
+    }
     Ok(())
 }
 

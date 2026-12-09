@@ -4,6 +4,8 @@ export type DraftStep = 'chat' | 'preview' | 'recipients' | 'review';
 export type TemplateMode = 'dynamic' | 'fixed';
 
 export interface DraftVersionSnapshot {
+  editorName?: string;
+  editorId?: string;
   versionNumber: number;
   revision: number;
   prefix: string;
@@ -147,6 +149,8 @@ export interface ICampaignDraft extends Document {
   heading: string;
   body: string;
   footer: string;
+  tracksRecipientStep?: boolean;
+  firstRecipientStepAt?: Date;
   draftVersions: DraftVersionSnapshot[];
   pendingSpellingFix?: PendingSpellingFix | null;
   mediaAttachment?: DraftMediaAttachment | null;
@@ -201,8 +205,12 @@ const CampaignDraftSchema = new Schema<ICampaignDraft>(
     heading: { type: String, default: '' },
     body: { type: String, default: '' },
     footer: { type: String, default: '' },
+    tracksRecipientStep: Boolean,
+    firstRecipientStepAt: Date,
     draftVersions: [
       {
+        editorName: String,
+        editorId: String,
         versionNumber: { type: Number, required: true },
         revision: { type: Number, required: true },
         prefix: { type: String, default: '' },
@@ -281,6 +289,13 @@ const CampaignDraftSchema = new Schema<ICampaignDraft>(
   },
   { timestamps: true }
 );
+
+CampaignDraftSchema.pre('save', function () {
+  if (this.isNew) this.tracksRecipientStep = true;
+  if (this.tracksRecipientStep && !this.firstRecipientStepAt && this.isModified('step') && this.step === 'recipients') {
+    this.firstRecipientStepAt = new Date();
+  }
+});
 
 export const CampaignDraftModel = mongoose.model<ICampaignDraft>('CampaignDraft', CampaignDraftSchema);
 

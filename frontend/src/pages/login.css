@@ -833,18 +833,18 @@
       stroke-dasharray: 15 115;
   }
 
-  @media (prefers-reduced-motion: no-preference) {
-      .dispatch-pulse, .satellite {
-          animation: aph-dispatch 3s linear infinite;
-          animation-delay: var(--signal-delay, 0s);
-      }
-      .satellite { animation-name: aph-card-receive; }
-      .satellite:nth-child(5), .dispatch-pulse:nth-child(2) { --signal-delay: -.5s; }
-      .satellite:nth-child(6), .dispatch-pulse:nth-child(3) { --signal-delay: -1s; }
-      .satellite:nth-child(7), .dispatch-pulse:nth-child(4) { --signal-delay: -1.5s; }
-      .satellite:nth-child(8), .dispatch-pulse:nth-child(5) { --signal-delay: -2s; }
-      .satellite:nth-child(9), .dispatch-pulse:nth-child(6) { --signal-delay: -2.5s; }
+  /* Dispatch lines and the card highlight run even with reduced motion on (requested): !important and the
+     higher specificity beat the global reduced-motion rules here and in index.css. */
+  .dispatch-pulse, .satellite {
+      animation: aph-dispatch 3s linear infinite !important;
+      animation-delay: var(--signal-delay, 0s) !important;
   }
+  .satellite { animation-name: aph-card-receive !important; }
+  .satellite:nth-child(5), .dispatch-pulse:nth-child(2) { --signal-delay: -.5s; }
+  .satellite:nth-child(6), .dispatch-pulse:nth-child(3) { --signal-delay: -1s; }
+  .satellite:nth-child(7), .dispatch-pulse:nth-child(4) { --signal-delay: -1.5s; }
+  .satellite:nth-child(8), .dispatch-pulse:nth-child(5) { --signal-delay: -2s; }
+  .satellite:nth-child(9), .dispatch-pulse:nth-child(6) { --signal-delay: -2.5s; }
 }
 
 @keyframes aph-dispatch {

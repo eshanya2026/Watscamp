@@ -1,122 +1,29 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Activity, AlertTriangle, Pause, Play, Radio, RefreshCw, Sparkles, X } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import { AlertTriangle, CheckCheck, Eye, Megaphone, Pause, Play, Radio, RefreshCw, Reply, Send, SlidersHorizontal } from 'lucide-react';
 import { apiFetch } from '../api/client';
-import { DashboardReportData, DateRangePreset, LiveMonitorRunRow, ReportRunRow } from '../types';
+import { DashboardReportData, DateRangePreset } from '../types';
 import { DateToolbar } from '../components/DateToolbar';
+import { AnimatedCount } from '../components/AnimatedCount';
+import { ReportRecipientList, RecipientListMetric } from '../components/ReportRecipientList';
+import { useActivity } from '../context/ActivityContext';
 
-interface QaAnswer {
-  question: string;
-  needsClarification: boolean;
-  clarificationQuestion?: string;
-  suggestions?: string[];
-  dataAvailable: boolean;
-  answer: string;
-  interpretedPeriod: {
-    label: string;
-    fromDate: string;
-    toDate: string;
-    timezone: string;
-  };
-  interpretedFilters: string[];
-  tablePreview?: Array<Record<string, string | number>>;
-  providerUsed: 'gemini' | 'groq' | 'demo';
-  isDemoResponse: boolean;
+const VALID_RANGES: DateRangePreset[] = ['today', 'yesterday', 'this_week', 'this_month', 'this_year', 'custom'];
+
+interface StatusCard {
+  key: string;
+  label: string;
+  value: number;
+  icon: LucideIcon;
+  /** Accent colour for the number, icon tile and progress bar. */
+  color: string;
+  tint: string;
+  caption: string;
+  /** Share of messages sent, drawn as a bar; omitted where it means nothing. */
+  share?: number;
+  list?: RecipientListMetric;
 }
-
-interface RunRecipientOutcome {
-  recipientRecordId: string;
-  selectionNumber: number;
-  employeeId: string;
-  employeeName: string;
-  department: string;
-  designation: string;
-  maskedPhone: string;
-  status: string;
-  sentAtIst: string;
-  deliveredAtIst: string;
-  readAtIst: string;
-  failedAtIst: string;
-  repliedAtIst: string;
-  lastErrorCode?: string;
-  failureCategory?: string;
-  lastError?: string;
-  replyText?: string;
-}
-
-interface ExcludedRecipientEntry {
-  employeeId: string;
-  selectionNumber: number;
-  name: string;
-  department: string;
-  reason: 'opted_out' | 'inactive' | 'invalid_number' | 'duplicate_phone';
-}
-
-interface RunFailureBreakdownItem {
-  reason: string;
-  category: string;
-  count: number;
-}
-
-interface SelectedRunDetails {
-  runId: string;
-  campaignId: string;
-  title: string;
-  status: string;
-  holdReason?: string;
-  providerTemplateName?: string;
-  providerTemplateStatus?: string;
-  actionableError?: string;
-  metrics: {
-    totalDestinations: number;
-    sentCount: number;
-    deliveredCount: number;
-    readCount: number;
-    failedCount: number;
-    replyCount: number;
-  };
-}
-
-function exclusionLabel(reason: ExcludedRecipientEntry['reason']): string {
-  switch (reason) {
-    case 'opted_out':
-      return 'Opted out from WhatsApp broadcasts';
-    case 'inactive':
-      return 'Inactive staff profile';
-    case 'invalid_number':
-      return 'Invalid phone format (not a valid WhatsApp mobile number)';
-    case 'duplicate_phone':
-      return 'Duplicate shared phone number (collapsed)';
-    default:
-      return reason;
-  }
-}
-
-function runStatusBadgeStyle(status: string, holdReason?: string): string {
-  if (status === 'Completed') return 'bg-[#E2F0ED] text-[#074742] border-[#A6CBC4]';
-  if (status === 'Needs attention') return 'bg-[#FDF0F0] text-[#B43838] border-[#EBC7C7]';
-  if (status === 'Partially failed') return 'bg-[#FEF7EC] text-[#9A5B13] border-[#F3D9B1]';
-  if (status === 'Queued' && holdReason === 'awaiting_template_approval') {
-    return 'bg-[#FEF7EC] text-[#9A5B13] border-[#E9CA92]';
-  }
-  if (status === 'Sending' || status === 'Queued') return 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]';
-  return 'bg-[#E7F0EE] text-[#445C59] border-[#CDDDD9]';
-}
-
-const VALID_RANGES: DateRangePreset[] = [
-  'today',
-  'yesterday',
-  'this_week',
-  'this_month',
-  'this_year',
-  'custom',
-];
-
-const QUICK_REPORT_PROMPTS = [
-  'Which department received the most messages this month?',
-  'Summarize sent, read, failed, and reply totals for this month.',
-  'Which campaigns had failed deliveries?',
-];
 
 export function ReportsPage() {
   const navigate = useNavigate();
@@ -128,877 +35,211 @@ export function ReportsPage() {
   const deptParam = searchParams.get('department') || '';
   const campaignParam = searchParams.get('campaignId') || '';
 
+  const { trackAction, updatePageState } = useActivity();
   const [report, setReport] = useState<DashboardReportData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [liveAutoRefresh, setLiveAutoRefresh] = useState(true);
+  const [live, setLive] = useState(true);
   const [lastSyncedAt, setLastSyncedAt] = useState('');
-  const [reusingRunId, setReusingRunId] = useState<string | null>(null);
+  const [listMetric, setListMetric] = useState<RecipientListMetric>('all');
+  const recipientSection = useRef<HTMLElement>(null);
 
-  // Ask about reports state
-  const [qaInput, setQaInput] = useState('');
-  const [qaLoading, setQaLoading] = useState(false);
-  const [qaError, setQaError] = useState('');
-  const [qaAnswer, setQaAnswer] = useState<QaAnswer | null>(null);
+  const filterQuery = (() => {
+    const qs = new URLSearchParams({ range: rangeParam });
+    if (rangeParam === 'custom' && fromParam && toParam) { qs.set('from', fromParam); qs.set('to', toParam); }
+    if (deptParam) qs.set('department', deptParam);
+    if (campaignParam) qs.set('campaignId', campaignParam);
+    return qs.toString();
+  })();
 
-  // Run drilldown state
-  const [selectedRun, setSelectedRun] = useState<SelectedRunDetails | null>(null);
-  const [drilldownRecipients, setDrilldownRecipients] = useState<RunRecipientOutcome[]>([]);
-  const [drilldownExclusions, setDrilldownExclusions] = useState<ExcludedRecipientEntry[]>([]);
-  const [drilldownFailureBreakdown, setDrilldownFailureBreakdown] = useState<RunFailureBreakdownItem[]>([]);
-  const [drilldownFilter, setDrilldownFilter] = useState<string>('all');
-  const [drilldownLoading, setDrilldownLoading] = useState(false);
+  const fetchReportData = useCallback(async (silent = false) => {
+    if (!silent) { setLoading(true); setError(''); }
+    try {
+      setReport(await apiFetch<{ success: boolean } & DashboardReportData>(`/reports?${filterQuery}`));
+      setLastSyncedAt(new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'Asia/Kolkata' }));
+    } catch (err) {
+      if (!silent) setError(err instanceof Error ? err.message : 'Unable to load reports.');
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [filterQuery]);
 
-  const fetchReportData = useCallback(
-    async (silent = false) => {
-      if (!silent) {
-        setLoading(true);
-        setError('');
-      }
-      try {
-        const qs = new URLSearchParams();
-        qs.set('range', rangeParam);
-        if (rangeParam === 'custom' && fromParam && toParam) {
-          qs.set('from', fromParam);
-          qs.set('to', toParam);
-        }
-        if (deptParam) qs.set('department', deptParam);
-        if (campaignParam) qs.set('campaignId', campaignParam);
-
-        const res = await apiFetch<{ success: boolean } & DashboardReportData>(
-          `/reports?${qs.toString()}`
-        );
-        setReport(res);
-        setLastSyncedAt(
-          new Date().toLocaleTimeString('en-IN', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            timeZone: 'Asia/Kolkata',
-          })
-        );
-      } catch (err) {
-        if (!silent) setError(err instanceof Error ? err.message : 'Unable to load reports.');
-      } finally {
-        if (!silent) setLoading(false);
-      }
-    },
-    [rangeParam, fromParam, toParam, deptParam, campaignParam]
-  );
-
+  useEffect(() => { void fetchReportData(false); }, [fetchReportData]);
   useEffect(() => {
-    void fetchReportData(false);
-  }, [fetchReportData]);
-
-  useEffect(() => {
-    if (!liveAutoRefresh) return;
-    const timer = setInterval(() => {
-      void fetchReportData(true);
-    }, 4000);
+    if (!live) return;
+    const timer = setInterval(() => void fetchReportData(true), 4000);
     return () => clearInterval(timer);
-  }, [liveAutoRefresh, fetchReportData]);
+  }, [live, fetchReportData]);
 
-  function updateFilters(updates: {
-    range?: DateRangePreset;
-    from?: string;
-    to?: string;
-    department?: string;
-    campaignId?: string;
-  }) {
+  function updateFilters(updates: { range?: DateRangePreset; from?: string; to?: string; department?: string; campaignId?: string }) {
     const next = new URLSearchParams(searchParams);
     if (updates.range) {
       next.set('range', updates.range);
-      if (updates.range === 'custom' && updates.from && updates.to) {
-        next.set('from', updates.from);
-        next.set('to', updates.to);
-      } else {
-        next.delete('from');
-        next.delete('to');
-      }
+      if (updates.range === 'custom' && updates.from && updates.to) { next.set('from', updates.from); next.set('to', updates.to); }
+      else { next.delete('from'); next.delete('to'); }
     }
-    if (updates.department !== undefined) {
-      if (updates.department) next.set('department', updates.department);
-      else next.delete('department');
-    }
-    if (updates.campaignId !== undefined) {
-      if (updates.campaignId) next.set('campaignId', updates.campaignId);
-      else next.delete('campaignId');
+    for (const key of ['department', 'campaignId'] as const) {
+      const value = updates[key];
+      if (value === undefined) continue;
+      if (value) next.set(key, value); else next.delete(key);
     }
     setSearchParams(next);
-  }
-
-  async function handleAskSubmit(e?: React.FormEvent, overrideQ?: string) {
-    if (e) e.preventDefault();
-    const q = (overrideQ ?? qaInput).trim();
-    if (!q || qaLoading) return;
-    if (overrideQ) setQaInput(overrideQ);
-
-    setQaLoading(true);
-    setQaError('');
-    try {
-      const res = await apiFetch<{ success: boolean } & QaAnswer>('/reports/ask', {
-        method: 'POST',
-        body: JSON.stringify({
-          question: q,
-          campaignId: campaignParam || undefined,
-        }),
+    const parts: string[] = [];
+    if (updates.range) parts.push(`range=${updates.range}${updates.from && updates.to ? ` (${updates.from} to ${updates.to})` : ''}`);
+    if (updates.department !== undefined) parts.push(`department=${updates.department || 'All'}`);
+    if (updates.campaignId !== undefined) parts.push(`campaignId=${updates.campaignId || 'All'}`);
+    if (parts.length > 0) {
+      trackAction('filter_reports', `Filtered Reports: ${parts.join(', ')}`, {
+        range: updates.range || rangeParam,
+        from: updates.from ?? fromParam,
+        to: updates.to ?? toParam,
+        department: updates.department ?? deptParam,
+        campaignId: updates.campaignId ?? campaignParam,
       });
-      setQaAnswer(res);
-    } catch (err) {
-      setQaError(err instanceof Error ? err.message : 'Unable to process report question.');
-    } finally {
-      setQaLoading(false);
     }
   }
 
-  const fetchRunDrilldown = useCallback(async (runId: string, silent = false) => {
-    if (!silent) setDrilldownLoading(true);
-    try {
-      const res = await apiFetch<{
-        run: SelectedRunDetails;
-        recipients: RunRecipientOutcome[];
-        exclusionsSummary?: ExcludedRecipientEntry[];
-        failureBreakdown?: RunFailureBreakdownItem[];
-      }>(`/reports/runs/${encodeURIComponent(runId)}`);
-      setSelectedRun(res.run);
-      setDrilldownRecipients(res.recipients || []);
-      setDrilldownExclusions(res.exclusionsSummary || []);
-      setDrilldownFailureBreakdown(res.failureBreakdown || []);
-    } catch (err) {
-      if (!silent) setError(err instanceof Error ? err.message : 'Unable to load recipient outcomes.');
-    } finally {
-      if (!silent) setDrilldownLoading(false);
-    }
-  }, []);
-
-  async function openRunDrilldown(run: ReportRunRow | LiveMonitorRunRow) {
-    setDrilldownFilter('all');
-    setDrilldownRecipients([]);
-    setDrilldownExclusions([]);
-    setDrilldownFailureBreakdown([]);
-    setSelectedRun({
-      runId: run.runId,
-      campaignId: run.campaignId,
-      title: run.title,
-      status: run.status,
-      holdReason: 'holdReason' in run ? run.holdReason : undefined,
-      providerTemplateName: 'providerTemplateName' in run ? run.providerTemplateName : undefined,
-      providerTemplateStatus: 'providerTemplateStatus' in run ? run.providerTemplateStatus : undefined,
-      actionableError: 'actionableError' in run ? run.actionableError : undefined,
-      metrics: 'metrics' in run
-        ? run.metrics
-        : {
-            totalDestinations: run.totalDestinations,
-            sentCount: run.sent,
-            deliveredCount: run.delivered ?? 0,
-            readCount: run.read,
-            failedCount: run.failed,
-            replyCount: run.replies,
-          },
-    });
-    await fetchRunDrilldown(run.runId, false);
-  }
-
-  useEffect(() => {
-    if (!selectedRun || !liveAutoRefresh) return;
-    const timer = setInterval(() => {
-      void fetchRunDrilldown(selectedRun.runId, true);
-    }, 4000);
-    return () => clearInterval(timer);
-  }, [selectedRun?.runId, liveAutoRefresh, fetchRunDrilldown]);
-
-  async function handleReuseTemplateForNewRecipients(campaignId: string, runId: string) {
-    if (reusingRunId) return;
-    setReusingRunId(runId);
-    try {
-      const res = await apiFetch<{ draft: { draftId: string } }>('/drafts', {
-        method: 'POST',
-        body: JSON.stringify({
-          mode: 'use_again',
-          sourceCampaignId: campaignId,
-          sourceRunId: runId,
-          clearRecipients: true,
-        }),
-      });
-      navigate(`/campaigns/draft/${res.draft.draftId}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reuse campaign template.');
-    } finally {
-      setReusingRunId(null);
-    }
+  function showRecipients(metric: RecipientListMetric) {
+    setListMetric(metric);
+    recipientSection.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   const kpis = report?.kpis;
-  const sentTotal = kpis?.messagesSent ?? 0;
-  const deliveredTotal = kpis?.messagesDelivered ?? 0;
-  const deliveredPct = sentTotal > 0 ? Math.round((deliveredTotal / sentTotal) * 100) : 0;
-  const readPct = sentTotal > 0 ? Math.round(((kpis?.messagesRead ?? 0) / sentTotal) * 100) : 0;
-  const failedTotal = kpis?.messagesFailed ?? 0;
-  const replyPct = sentTotal > 0 ? Math.round(((kpis?.repliesReceived ?? 0) / sentTotal) * 100) : 0;
+  const sent = kpis?.messagesSent ?? 0;
+  const delivered = kpis?.messagesDelivered ?? 0;
+  const read = kpis?.messagesRead ?? 0;
+  const failed = kpis?.messagesFailed ?? 0;
+  const replies = kpis?.repliesReceived ?? 0;
+  const pct = (n: number) => (sent > 0 ? Math.min(100, Math.round((n / sent) * 100)) : 0);
+  const campaigns = report?.filters?.campaigns || [];
+  const campaignTitle = campaigns.find(c => c.campaignId === campaignParam)?.title;
+
+  useEffect(() => {
+    updatePageState({
+      range: rangeParam,
+      from: fromParam || undefined,
+      to: toParam || undefined,
+      department: deptParam || undefined,
+      campaignId: campaignParam || undefined,
+      campaignTitle: campaignTitle || undefined,
+      listMetric,
+    });
+  }, [rangeParam, fromParam, toParam, deptParam, campaignParam, campaignTitle, listMetric, updatePageState]);
+
+  const cards: StatusCard[] = [
+    { key: 'campaigns', label: 'Campaigns', value: kpis?.totalCampaigns ?? 0, icon: Megaphone, color: '#18251F', tint: '#EEF3F1', caption: 'Launched runs' },
+    { key: 'sent', label: 'Sent', value: sent, icon: Send, color: '#074742', tint: '#E2F0ED', caption: 'Dispatched to WhatsApp', share: sent ? 100 : 0, list: 'sent' },
+    { key: 'delivered', label: 'Delivered', value: delivered, icon: CheckCheck, color: '#0D9488', tint: '#E2F5F2', caption: sent ? `${pct(delivered)}% of sent` : 'Handset receipts', share: pct(delivered), list: 'delivered' },
+    { key: 'read', label: 'Read', value: read, icon: Eye, color: '#2563EB', tint: '#EFF6FF', caption: sent ? `${pct(read)}% read rate` : 'Read receipts', share: pct(read), list: 'read' },
+    { key: 'failed', label: 'Failed', value: failed, icon: AlertTriangle, color: '#B43838', tint: '#FDF0F0', caption: failed ? `${pct(failed)}% of sent` : 'No delivery failures', share: pct(failed), list: 'failed' },
+    { key: 'replies', label: 'Replies', value: replies, icon: Reply, color: '#6D28D9', tint: '#F5F0FF', caption: sent ? `${pct(replies)}% response rate` : 'Attributed replies', share: pct(replies), list: 'replies' },
+  ];
 
   return (
     <div className="space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="page-title">Reports</h1>
-          <p className="text-[14px] text-[#56645C] mt-1">
-            Live delivery monitoring, failure diagnostics, department breakdowns, and natural-language analytics.
-          </p>
+          <p className="mt-1 text-[14px] text-[#56645C]">Live message status, and who has received, read, or replied to each campaign.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[#074742] bg-[#E2F0ED] border border-[#A6CBC4] rounded-full shadow-sm px-3 py-1.5 tabular-nums">
-            <span
-              className={`w-2 h-2 rounded-full ${liveAutoRefresh ? 'bg-[#074742] animate-pulse' : 'bg-[#8A968F]'}`}
-              aria-hidden="true"
-            />
-            <span>{liveAutoRefresh ? 'Live monitoring (4s)' : 'Live paused'}</span>
-            {lastSyncedAt && <span className="text-[#445C59]">· {lastSyncedAt}</span>}
+          <div className="inline-flex items-center gap-2 rounded-full border border-[#A6CBC4] bg-[#E2F0ED] px-3 py-1.5 text-[12.5px] font-medium tabular-nums text-[#074742] shadow-sm">
+            <span className="relative flex h-2 w-2" aria-hidden="true">
+              {live && <span className="live-radar-ring absolute inset-0 rounded-full bg-[#074742]" />}
+              <span className={`relative h-2 w-2 rounded-full ${live ? 'bg-[#074742]' : 'bg-[#8A968F]'}`} />
+            </span>
+            {live ? 'Live' : 'Paused'}
+            {lastSyncedAt && <span className="text-[#445C59]">· updated {lastSyncedAt}</span>}
           </div>
-          <button
-            type="button"
-            onClick={() => setLiveAutoRefresh((v) => !v)}
-            className="btn-secondary h-8 px-3 text-[12.5px]"
-          >
-            {liveAutoRefresh ? <Pause className="w-3.5 h-3.5" aria-hidden="true" /> : <Play className="w-3.5 h-3.5" aria-hidden="true" />}
-            {liveAutoRefresh ? 'Pause live' : 'Resume live'}
+          <button type="button" onClick={() => setLive(v => !v)} className="btn-secondary h-8 px-3 text-[12.5px]">
+            {live ? <Pause className="h-3.5 w-3.5" aria-hidden="true" /> : <Play className="h-3.5 w-3.5" aria-hidden="true" />}
+            {live ? 'Pause live' : 'Resume live'}
           </button>
-          <button
-            type="button"
-            onClick={() => navigate('/live')}
-            className="btn-secondary h-8 px-3 text-[12.5px] text-[#074742] border-[#A6CBC4] hover:bg-[#E2F0ED]"
-          >
-            <Radio className="w-3.5 h-3.5" aria-hidden="true" />
-            Live Monitor
+          <button type="button" onClick={() => void fetchReportData(false)} className="btn-secondary h-8 px-3 text-[12.5px]" aria-label="Refresh reports now">
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh
           </button>
-          <button
-            type="button"
-            onClick={() => void fetchReportData(false)}
-            className="btn-secondary h-8 px-3 text-[12.5px]"
-            aria-label="Refresh reports now"
-          >
-            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-            Refresh
+          <button type="button" onClick={() => navigate('/live')} className="btn-secondary h-8 border-[#A6CBC4] px-3 text-[12.5px] text-[#074742] hover:bg-[#E2F0ED]">
+            <Radio className="h-3.5 w-3.5" aria-hidden="true" /> Live Monitor
           </button>
-          <div className="text-[12.5px] font-medium text-[#526663] bg-white border border-[#D8E3E0] rounded-full shadow-sm px-3.5 py-1.5 tabular-nums">
-            Asia/Kolkata (IST)
-          </div>
         </div>
       </header>
 
-      {/* Date Range Toolbar + Scoped Filters */}
-      <div className="space-y-3">
-        <DateToolbar
-          preset={rangeParam}
-          fromDate={fromParam}
-          toDate={toParam}
-          onChange={(next) => updateFilters({ range: next.range, from: next.from, to: next.to })}
-        />
-
-        <div className="ops-card px-4 py-3.5 flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-2">
-            <label htmlFor="report-campaign-filter" className="text-[13px] font-medium text-[#56645C]">
-              Campaign
-            </label>
-            <select
-              id="report-campaign-filter"
-              value={campaignParam}
-              onChange={(e) => updateFilters({ campaignId: e.target.value })}
-              className="field h-9 px-3 text-[13px]"
-            >
+      {/* 1. Filters */}
+      <section aria-labelledby="report-filters-title" className="space-y-3">
+        <h2 id="report-filters-title" className="flex items-center gap-2 text-[13px] font-semibold uppercase tracking-wide text-[#56645C]">
+          <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" /> Filters
+        </h2>
+        <DateToolbar preset={rangeParam} fromDate={fromParam} toDate={toParam}
+          onChange={next => updateFilters({ range: next.range, from: next.from, to: next.to })} />
+        <div className="ops-card flex flex-wrap items-end gap-4 px-4 py-3.5">
+          <label className="flex min-w-[14rem] flex-1 flex-col gap-1 text-[12px] font-medium text-[#56645C]">
+            Campaign
+            <select value={campaignParam} onChange={e => updateFilters({ campaignId: e.target.value })} className="field h-9 px-3 text-[13px] text-[#18251F]">
               <option value="">All campaigns</option>
-              {(report?.filters?.campaigns || []).map((campaign) => (
-                <option key={campaign.campaignId} value={campaign.campaignId}>
-                  {campaign.title}
-                </option>
-              ))}
+              {campaigns.map(c => <option key={c.campaignId} value={c.campaignId}>{c.title}</option>)}
             </select>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <label htmlFor="report-dept-filter" className="text-[13px] font-medium text-[#56645C]">
-              Department
-            </label>
-            <select
-              id="report-dept-filter"
-              value={deptParam}
-              onChange={(e) => updateFilters({ department: e.target.value })}
-              className="field h-9 px-3 text-[13px]"
-            >
+          </label>
+          <label className="flex min-w-[14rem] flex-1 flex-col gap-1 text-[12px] font-medium text-[#56645C]">
+            Department
+            <select value={deptParam} onChange={e => updateFilters({ department: e.target.value })} className="field h-9 px-3 text-[13px] text-[#18251F]">
               <option value="">All departments</option>
-              {(report?.filters?.departments || []).map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
+              {(report?.filters?.departments || []).map(d => <option key={d} value={d}>{d}</option>)}
             </select>
-          </div>
-
+          </label>
           {(deptParam || campaignParam) && (
-            <button
-              type="button"
-              onClick={() => updateFilters({ department: '', campaignId: '' })}
-              className="btn-secondary h-9 px-3 text-[12.5px]"
-            >
-              Reset scoped filters
+            <button type="button" onClick={() => updateFilters({ department: '', campaignId: '' })} className="btn-secondary h-9 px-3 text-[12.5px]">
+              Clear filters
             </button>
           )}
         </div>
-      </div>
-
-      {/* Natural Language Reports Q&A */}
-      <section className="ops-card p-5 md:p-6 border-l-4 border-l-[#074742] space-y-4">
-        <div className="flex items-start gap-3">
-          <span className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#094D47] to-[#032623] text-white shadow-md flex items-center justify-center shrink-0 mt-0.5">
-            <Sparkles className="w-4.5 h-4.5" aria-hidden="true" />
-          </span>
-          <div>
-            <h2 className="section-title">Ask about reports</h2>
-            <p className="text-[13px] text-[#56645C] mt-0.5">
-              Ask questions across sent, read, failed, and attributed reply metrics for any period or department.
-            </p>
-          </div>
-        </div>
-
-        <form onSubmit={(e) => void handleAskSubmit(e)} className="flex flex-col sm:flex-row gap-2.5">
-          <input
-            type="text"
-            value={qaInput}
-            onChange={(e) => setQaInput(e.target.value)}
-            placeholder="e.g., How many Nursing messages were read this month?"
-            aria-label="Ask about reports"
-            className="field flex-1 h-[44px] px-3.5 text-[14px]"
-          />
-          <button
-            type="submit"
-            disabled={qaLoading || !qaInput.trim()}
-            className="btn-primary h-[44px] px-5 text-[14px] shrink-0 disabled:opacity-50"
-          >
-            {qaLoading ? 'Analyzing…' : 'Ask'}
-          </button>
-        </form>
-
-        {!qaAnswer && (
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            <span className="text-[12px] text-[#56645C]">Try:</span>
-            {QUICK_REPORT_PROMPTS.map((sample) => (
-              <button
-                key={sample}
-                type="button"
-                onClick={() => void handleAskSubmit(undefined, sample)}
-                className="text-[12px] px-2.5 py-1 rounded-full bg-[#F1F4F0] border border-[#DCE3DD] text-[#18251F] hover:border-[#176344] hover:text-[#176344] transition-colors"
-              >
-                {sample}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {qaError && (
-          <div role="alert" className="text-[13px] text-[#A73535]">
-            {qaError}
-          </div>
-        )}
-
-        {qaAnswer && (
-          <div className="border border-[#CDDDD9] rounded-xl bg-[#F7FBFA] shadow-md p-4 space-y-3">
-            <div className="flex flex-wrap gap-1.5 text-[12px] text-[#445C59]">
-              {qaAnswer.interpretedFilters.map((f) => (
-                <span
-                  key={f}
-                  className="px-2.5 py-0.5 rounded-full bg-[#E2F0ED] border border-[#A6CBC4] text-[#074742] font-medium tabular-nums"
-                >
-                  {f}
-                </span>
-              ))}
-              {qaAnswer.isDemoResponse && (
-                <span className="px-2.5 py-0.5 rounded-full bg-white border border-[#DCE3DD]">
-                  Local demo Q&amp;A
-                </span>
-              )}
-            </div>
-
-            <p className="text-[14px] leading-[21px] text-[#18251F] whitespace-pre-wrap">
-              {qaAnswer.answer}
-            </p>
-
-            {qaAnswer.needsClarification && qaAnswer.suggestions && (
-              <div className="flex flex-wrap gap-2">
-                {qaAnswer.suggestions.map((sug) => (
-                  <button
-                    key={sug}
-                    type="button"
-                    onClick={() => void handleAskSubmit(undefined, sug)}
-                    className="text-[12px] px-3 py-1 rounded-full bg-white border border-[#176344]/40 text-[#176344] hover:bg-[#E8F1EC]"
-                  >
-                    {sug}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {qaAnswer.tablePreview && qaAnswer.tablePreview.length > 0 && (
-              <div className="overflow-x-auto bg-white border border-[#DCE3DD] rounded-[8px]">
-                <table className="w-full text-left border-collapse text-[13px]">
-                  <thead className="bg-[#F1F4F0] text-[#56645C]">
-                    <tr>
-                      {Object.keys(qaAnswer.tablePreview[0]).map((col) => (
-                        <th key={col} className="py-2 px-3 font-medium border-b border-[#DCE3DD]">
-                          {col}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#EBF0EB]">
-                    {qaAnswer.tablePreview.map((row, idx) => (
-                      <tr key={idx}>
-                        {Object.values(row).map((val, cIdx) => (
-                          <td key={cIdx} className="py-2 px-3 tabular-nums text-[#18251F]">
-                            {String(val)}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
       </section>
 
-      {error && (
-        <div
-          role="alert"
-          className="text-[13.5px] text-[#A73535] bg-[#FBEFEF] border border-[#EBC7C7] rounded-[10px] p-4"
-        >
-          {error}
-        </div>
-      )}
+      {error && <div role="alert" className="rounded-[10px] border border-[#EBC7C7] bg-[#FBEFEF] p-4 text-[13.5px] text-[#A73535]">{error}</div>}
 
-      {/* Report Summary KPIs */}
-      <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-        <div className="ops-card p-5">
-          <div className="text-[13px] font-medium text-[#56645C]">Total campaigns</div>
-          <div className="text-[30px] leading-[36px] font-semibold text-[#18251F] tabular-nums mt-2">
-            {loading && !kpis ? '—' : kpis?.totalCampaigns ?? 0}
-          </div>
-          <div className="text-[12px] text-[#56645C] mt-1">Launched runs</div>
-        </div>
-        <div className="ops-card p-5">
-          <div className="text-[13px] font-medium text-[#445C59]">Messages sent</div>
-          <div className="text-[30px] leading-[36px] font-semibold text-[#074742] tabular-nums mt-2">
-            {loading && !kpis ? '—' : sentTotal}
-          </div>
-          <div className="text-[12px] text-[#526663] mt-1">Dispatched</div>
-        </div>
-        <div className="ops-card p-5">
-          <div className="text-[13px] font-medium text-[#445C59]">Messages delivered</div>
-          <div className="text-[30px] leading-[36px] font-semibold text-[#0D6B63] tabular-nums mt-2">
-            {loading && !kpis ? '—' : deliveredTotal}
-          </div>
-          <div className="text-[12px] text-[#526663] mt-1 tabular-nums">
-            {sentTotal > 0 ? `${deliveredPct}% delivered` : 'Handset receipts'}
-          </div>
-        </div>
-        <div className="ops-card p-5">
-          <div className="text-[13px] font-medium text-[#56645C]">Messages read</div>
-          <div className="text-[30px] leading-[36px] font-semibold text-[#2563EB] tabular-nums mt-2">
-            {loading && !kpis ? '—' : kpis?.messagesRead ?? 0}
-          </div>
-          <div className="text-[12px] text-[#56645C] mt-1 tabular-nums">
-            {sentTotal > 0 ? `${readPct}% read rate` : 'Read receipts'}
-          </div>
-        </div>
-        <div className="ops-card p-5">
-          <div className="text-[13px] font-medium text-[#56645C]">Messages failed</div>
-          <div className="text-[30px] leading-[36px] font-semibold text-[#B43838] tabular-nums mt-2">
-            {loading && !kpis ? '—' : failedTotal}
-          </div>
-          <div className="text-[12px] text-[#B43838] mt-1">
-            {failedTotal > 0 ? 'See failure reasons below' : 'No delivery failures'}
-          </div>
-        </div>
-        <div className="ops-card p-5">
-          <div className="text-[13px] font-medium text-[#56645C]">Replies received</div>
-          <div className="text-[30px] leading-[36px] font-semibold text-[#6D28D9] tabular-nums mt-2">
-            {loading && !kpis ? '—' : kpis?.repliesReceived ?? 0}
-          </div>
-          <div className="text-[12px] text-[#56645C] mt-1 tabular-nums">
-            {sentTotal > 0 ? `${replyPct}% response rate` : 'Attributed replies'}
-          </div>
-        </div>
-      </section>
-
-      {/* Shortcut banner to dedicated Live Monitor */}
-      <section className="ops-card px-5 py-4 flex flex-wrap items-center justify-between gap-4 bg-gradient-to-r from-[#F4FAF8] to-white border-[#C5DDD7]">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#094D47] to-[#032623] text-[#5EEAD4] flex items-center justify-center shadow-sm shrink-0">
-            <Activity className="w-4 h-4" aria-hidden="true" />
-          </span>
-          <div className="min-w-0">
-            <h2 className="text-[14.5px] font-semibold text-[#18251F]">
-              Looking for active sends, scheduled countdowns, or today&apos;s live runs?
-            </h2>
-            <p className="text-[12.5px] text-[#56645C]">
-              Live monitoring and scheduled campaigns appear on the Live Monitor screen today and move into Reports automatically the next day.
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => navigate('/live')}
-          className="btn-primary h-9 px-4 text-[13px] shrink-0"
-        >
-          <Radio className="w-3.5 h-3.5" aria-hidden="true" />
-          Open Live Monitor
-        </button>
-      </section>
-
-      {/* Department Breakdown Table */}
-      <section className="ops-card overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#DCE3DD] flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="section-title">Department breakdown</h2>
-            <p className="text-[12.5px] text-[#56645C] mt-0.5">
-              Aggregated metrics per targeted department snapshot.
-            </p>
-          </div>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-[13.5px]">
-            <thead className="bg-[#F1F4F0] text-[#56645C]">
-              <tr>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD]">Department</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Campaigns</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Sent</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Delivered</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Read</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] w-36">Read Rate</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Failed</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Replies</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#EBF0EB] bg-white">
-              {(report?.departmentBreakdown || []).length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="py-8 text-center text-[#56645C]">
-                    No department activity in this date range.
-                  </td>
-                </tr>
-              ) : (
-                (report?.departmentBreakdown || []).map((row) => {
-                  const deptReadRate = row.sent > 0 ? Math.round((row.read / row.sent) * 100) : 0;
-                  return (
-                    <tr key={row.department} className="hover:bg-[#F7F8F5]">
-                      <td className="py-3 px-4 font-medium text-[#18251F]">{row.department}</td>
-                      <td className="py-3 px-4 text-right tabular-nums">{row.campaigns}</td>
-                      <td className="py-3 px-4 text-right tabular-nums text-[#074742] font-medium">{row.sent}</td>
-                      <td className="py-3 px-4 text-right tabular-nums text-[#0D6B63]">{row.delivered ?? 0}</td>
-                      <td className="py-3 px-4 text-right tabular-nums text-[#2563EB]">{row.read}</td>
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2">
-                          <div className="flex-1 h-2 rounded-full bg-[#E7F0EE] overflow-hidden shadow-inner">
-                            <div
-                              className="h-full rounded-full bg-gradient-to-r from-[#042E2B] via-[#074742] to-[#0D6B63]"
-                              style={{ width: `${deptReadRate}%` }}
-                            />
-                          </div>
-                          <span className="text-[12px] text-[#56645C] tabular-nums w-9 text-right">
-                            {deptReadRate}%
-                          </span>
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-right tabular-nums text-[#A73535]">{row.failed}</td>
-                      <td className="py-3 px-4 text-right tabular-nums text-[#6D28D9]">{row.replies}</td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {/* Campaign Runs Table with Drilldown */}
-      <section className="ops-card overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#DCE3DD]">
-          <h2 className="section-title">Campaign runs (period log)</h2>
-          <p className="text-[12.5px] text-[#56645C] mt-0.5">
-            Inspect event timestamps in this date range, per-employee delivery receipts, and failure causes.
+      {/* 2. Live message status */}
+      <section aria-labelledby="live-status-title" className="space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 id="live-status-title" className="text-[16px] font-semibold text-[#18251F]">Live message status</h2>
+          <p className="text-[12.5px] text-[#56645C]">
+            {campaignTitle ? `Campaign: ${campaignTitle}` : 'All campaigns'}{deptParam && ` · ${deptParam}`} · click a card to see the people
           </p>
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-[13.5px]">
-            <thead className="bg-[#F1F4F0] text-[#56645C]">
-              <tr>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD]">Campaign</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD]">Started (IST)</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD]">Status</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Sent</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Delivered</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Read</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Failed</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD] text-right">Replies</th>
-                <th className="py-2.5 px-4 font-medium border-b border-[#DCE3DD]">Outcomes</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#EBF0EB] bg-white">
-              {(report?.runs || []).length === 0 ? (
-                <tr>
-                  <td colSpan={9} className="py-8 text-center text-[#56645C]">
-                    No launched campaign runs matched your date range filters.
-                  </td>
-                </tr>
-              ) : (
-                (report?.runs || []).map((run) => (
-                  <tr key={run.runId} className="hover:bg-[#F7F8F5]">
-                    <td className="py-3 px-4">
-                      <div className="font-medium text-[#18251F]">{run.title}</div>
-                      {run.failureReasons && run.failureReasons.length > 0 && (
-                        <div className="text-[11.5px] text-[#B43838] mt-0.5">
-                          {run.failureReasons.map((fr) => `${fr.count}× ${fr.reason}`).join(' · ')}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 tabular-nums text-[#56645C]">{run.actualStartedAtIst}</td>
-                    <td className="py-3 px-4">
-                      <span
-                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full border text-[12px] font-medium ${runStatusBadgeStyle(run.status)}`}
-                      >
-                        {run.status}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-right tabular-nums text-[#074742] font-medium">{run.sent}</td>
-                    <td className="py-3 px-4 text-right tabular-nums text-[#0D6B63]">{run.delivered ?? 0}</td>
-                    <td className="py-3 px-4 text-right tabular-nums text-[#2563EB]">{run.read}</td>
-                    <td className="py-3 px-4 text-right tabular-nums text-[#B43838]">{run.failed}</td>
-                    <td className="py-3 px-4 text-right tabular-nums text-[#6D28D9]">{run.replies}</td>
-                    <td className="py-3 px-4">
-                      <button
-                        type="button"
-                        onClick={() => void openRunDrilldown(run)}
-                        className="text-[13px] font-medium text-[#074742] hover:underline"
-                      >
-                        View recipients
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
+          {cards.map(card => {
+            const Icon = card.icon;
+            const active = card.list !== undefined && card.list === listMetric;
+            const body = (
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="text-[13px] font-medium text-[#445C59]">{card.label}</span>
+                  <span className="grid h-8 w-8 place-items-center rounded-lg" style={{ background: card.tint, color: card.color }}>
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                </div>
+                <div className="mt-2 text-[32px] font-semibold leading-[38px]" style={{ color: card.color }}>
+                  {loading && !kpis ? '—' : <AnimatedCount value={card.value} />}
+                </div>
+                <div className="mt-1 text-[12px] tabular-nums text-[#56645C]">{card.caption}</div>
+                {card.share !== undefined && (
+                  <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-[#EEF3F1]" aria-hidden="true">
+                    <div className="h-full rounded-full transition-[width] duration-700 ease-out" style={{ width: `${card.share}%`, background: card.color }} />
+                  </div>
+                )}
+              </>
+            );
+            return card.list ? (
+              <button key={card.key} type="button" onClick={() => showRecipients(card.list!)} aria-pressed={active}
+                aria-label={`${card.label}: ${card.value}. Show these recipients`}
+                className={`ops-card p-5 text-left transition hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-2 focus-visible:outline-[#074742] ${active ? 'ring-2 ring-[#074742]/70' : ''}`}>
+                {body}
+              </button>
+            ) : <div key={card.key} className="ops-card p-5">{body}</div>;
+          })}
         </div>
       </section>
 
-      {/* Run Recipient Drilldown Drawer */}
-      {selectedRun && (
-        <div className="fixed inset-0 z-50 flex justify-end">
-          <div
-            className="fixed inset-0 bg-[#18251F]/35 backdrop-blur-[1px]"
-            onClick={() => setSelectedRun(null)}
-            aria-hidden="true"
-          />
-          <aside
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Recipient outcomes for ${selectedRun.title}`}
-            className="relative z-10 w-full max-w-[760px] h-full bg-white border-l border-[#D8E3E0] md:rounded-l-2xl shadow-2xl flex flex-col overflow-hidden"
-          >
-            <div className="px-5 py-3.5 border-b border-[#DCE3DD] flex items-center justify-between gap-3 shrink-0">
-              <div className="min-w-0">
-                <h2 className="text-[15.5px] font-semibold text-[#18251F] truncate">
-                  {selectedRun.title} — Live recipient outcomes
-                </h2>
-                <div className="text-[12px] text-[#56645C] flex flex-wrap items-center gap-2 mt-0.5">
-                  <span className={`px-2 py-0.5 rounded-full border font-medium ${runStatusBadgeStyle(selectedRun.status, selectedRun.holdReason)}`}>
-                    {selectedRun.holdReason === 'awaiting_template_approval' ? `${selectedRun.status} · Pending Meta approval` : selectedRun.status}
-                  </span>
-                  {selectedRun.providerTemplateName && (
-                    <span className="font-mono text-[#074742]">{selectedRun.providerTemplateName}</span>
-                  )}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedRun(null)}
-                aria-label="Close recipient outcomes"
-                className="w-8 h-8 rounded-[8px] flex items-center justify-center text-[#56645C] hover:bg-[#F1F4F0]"
-              >
-                <X className="w-[18px] h-[18px]" />
-              </button>
-            </div>
-
-            <div className="px-5 py-3 border-b border-[#EBF0EB] bg-[#F7F8F5] space-y-2.5 shrink-0">
-              <div className="grid grid-cols-5 gap-2 text-center text-[12px] tabular-nums">
-                <div className="rounded-lg bg-white border border-[#DCE3DD] py-1.5">
-                  <div className="text-[#56645C]">Total</div>
-                  <div className="font-semibold text-[#18251F]">{selectedRun.metrics.totalDestinations}</div>
-                </div>
-                <div className="rounded-lg bg-white border border-[#DCE3DD] py-1.5">
-                  <div className="text-[#56645C]">Sent</div>
-                  <div className="font-semibold text-[#074742]">{selectedRun.metrics.sentCount}</div>
-                </div>
-                <div className="rounded-lg bg-white border border-[#DCE3DD] py-1.5">
-                  <div className="text-[#56645C]">Delivered</div>
-                  <div className="font-semibold text-[#0D6B63]">{selectedRun.metrics.deliveredCount}</div>
-                </div>
-                <div className="rounded-lg bg-white border border-[#DCE3DD] py-1.5">
-                  <div className="text-[#56645C]">Read</div>
-                  <div className="font-semibold text-[#2563EB]">{selectedRun.metrics.readCount}</div>
-                </div>
-                <div className="rounded-lg bg-white border border-[#DCE3DD] py-1.5">
-                  <div className="text-[#56645C]">Failed</div>
-                  <div className="font-semibold text-[#B43838]">{selectedRun.metrics.failedCount}</div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { key: 'all', label: `All (${drilldownRecipients.length})` },
-                    { key: 'failed', label: `Failed (${drilldownRecipients.filter((r) => r.status === 'failed').length})` },
-                    { key: 'delivered', label: `Delivered (${drilldownRecipients.filter((r) => r.status === 'delivered').length})` },
-                    { key: 'read', label: `Read (${drilldownRecipients.filter((r) => r.status === 'read').length})` },
-                    { key: 'sent', label: `Sent (${drilldownRecipients.filter((r) => r.status === 'sent').length})` },
-                    { key: 'pending', label: `Pending (${drilldownRecipients.filter((r) => ['pending', 'dispatching', 'reconciling'].includes(r.status)).length})` },
-                  ].map((tab) => (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      onClick={() => setDrilldownFilter(tab.key)}
-                      className={`h-7 px-2.5 rounded-full text-[12px] font-medium border transition-colors ${
-                        drilldownFilter === tab.key
-                          ? 'bg-[#074742] text-white border-[#074742]'
-                          : 'bg-white text-[#445C59] border-[#DCE3DD] hover:bg-[#EEF4F2]'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  disabled={reusingRunId === selectedRun.runId}
-                  onClick={() => void handleReuseTemplateForNewRecipients(selectedRun.campaignId, selectedRun.runId)}
-                  className="btn-secondary h-7 px-2.5 text-[12px] text-[#074742] border-[#A6CBC4]"
-                >
-                  Use for other recipients
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-auto p-5 space-y-5">
-              {drilldownFailureBreakdown.length > 0 && (
-                <div className="rounded-xl border border-[#EBC7C7] bg-[#FDF0F0] p-3.5 space-y-1.5">
-                  <div className="text-[12.5px] font-semibold text-[#A73535] flex items-center gap-1.5">
-                    <AlertTriangle className="w-4 h-4" aria-hidden="true" />
-                    Failure reasons breakdown
-                  </div>
-                  <ul className="text-[12.5px] text-[#7D2626] space-y-1">
-                    {drilldownFailureBreakdown.map((fb, idx) => (
-                      <li key={idx} className="tabular-nums">
-                        <strong>{fb.count} recipient(s):</strong> {fb.reason}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {drilldownLoading ? (
-                <p className="text-[14px] text-[#56645C]">Loading recipient outcomes…</p>
-              ) : (
-                <table className="w-full text-left border-collapse text-[13px]">
-                  <thead className="bg-[#F1F4F0] text-[#56645C]">
-                    <tr>
-                      <th className="py-2.5 px-3 font-medium border-b border-[#DCE3DD]">No.</th>
-                      <th className="py-2.5 px-3 font-medium border-b border-[#DCE3DD]">Employee</th>
-                      <th className="py-2.5 px-3 font-medium border-b border-[#DCE3DD]">Department</th>
-                      <th className="py-2.5 px-3 font-medium border-b border-[#DCE3DD]">Status</th>
-                      <th className="py-2.5 px-3 font-medium border-b border-[#DCE3DD]">Milestones / Failure Reason / Reply</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#EBF0EB]">
-                    {drilldownRecipients
-                      .filter((r) => {
-                        if (drilldownFilter === 'all') return true;
-                        if (drilldownFilter === 'pending') return ['pending', 'dispatching', 'reconciling'].includes(r.status);
-                        return r.status === drilldownFilter;
-                      })
-                      .map((r) => (
-                        <tr key={r.recipientRecordId}>
-                          <td className="py-2.5 px-3 tabular-nums text-[#56645C]">#{r.selectionNumber}</td>
-                          <td className="py-2.5 px-3">
-                            <div className="font-medium text-[#18251F]">{r.employeeName}</div>
-                            <div className="text-[12px] text-[#56645C] tabular-nums">{r.employeeId} · {r.maskedPhone}</div>
-                          </td>
-                          <td className="py-2.5 px-3 text-[#18251F]">{r.department}</td>
-                          <td className="py-2.5 px-3">
-                            <span
-                              className={`inline-flex px-2 py-0.5 rounded-full text-[11.5px] font-semibold border ${
-                                r.status === 'failed'
-                                  ? 'bg-[#FDF0F0] text-[#A73535] border-[#EBC7C7]'
-                                  : r.status === 'read'
-                                    ? 'bg-[#EFF6FF] text-[#2563EB] border-[#BFDBFE]'
-                                    : r.status === 'delivered'
-                                      ? 'bg-[#E2F0ED] text-[#0D6B63] border-[#A6CBC4]'
-                                      : r.status === 'sent'
-                                        ? 'bg-[#EEF4F2] text-[#074742] border-[#CDDDD9]'
-                                        : 'bg-[#F1F4F0] text-[#56645C] border-[#DCE3DD]'
-                              }`}
-                            >
-                              {r.status}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-[12px] text-[#56645C] space-y-1 tabular-nums">
-                            {r.sentAtIst !== '—' && <div>Sent: {r.sentAtIst}</div>}
-                            {r.deliveredAtIst !== '—' && <div className="text-[#0D6B63]">Delivered: {r.deliveredAtIst}</div>}
-                            {r.readAtIst !== '—' && <div className="text-[#2563EB]">Read: {r.readAtIst}</div>}
-                            {r.status === 'failed' && (
-                              <div className="text-[#A73535] font-medium">
-                                {r.failedAtIst !== '—' ? `Failed (${r.failedAtIst}): ` : 'Failed: '}
-                                {r.lastError || 'WhatsApp delivery failed'}
-                                {r.lastErrorCode && (
-                                  <span className="ml-1.5 text-[11px] font-mono px-1.5 py-0.5 rounded bg-[#FDF0F0] border border-[#EBC7C7]">
-                                    {r.lastErrorCode}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                            {r.replyText && (
-                              <div className="text-[#18251F] pt-0.5 font-medium">
-                                Reply ({r.repliedAtIst}): “{r.replyText}”
-                              </div>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
-              )}
-
-              {drilldownExclusions.length > 0 && (
-                <div className="border-t border-[#DCE3DD] pt-4 space-y-2">
-                  <h3 className="text-[13px] font-semibold text-[#18251F]">
-                    Excluded before dispatch ({drilldownExclusions.length})
-                  </h3>
-                  <div className="rounded-xl border border-[#DCE3DD] divide-y divide-[#EBF0EB] text-[12.5px]">
-                    {drilldownExclusions.map((ex, i) => (
-                      <div key={i} className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-medium text-[#18251F]">
-                          #{ex.selectionNumber} {ex.name} ({ex.department})
-                        </span>
-                        <span className="px-2 py-0.5 rounded-full bg-[#FEF7EC] border border-[#E9CA92] text-[#9A5B13]">
-                          {exclusionLabel(ex.reason)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </aside>
-        </div>
-      )}
+      {/* 3. Recipient status */}
+      <ReportRecipientList ref={recipientSection} metric={listMetric} onMetricChange={setListMetric} filterQuery={filterQuery} live={live} />
     </div>
   );
 }

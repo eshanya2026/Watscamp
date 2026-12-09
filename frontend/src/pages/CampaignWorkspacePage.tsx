@@ -244,7 +244,9 @@ export function CampaignWorkspacePage() {
   const [uploadUrlInput, setUploadUrlInput] = useState('');
   const [uploadError, setUploadError] = useState('');
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
-  const idempotencyKeyRef = useRef<string>(`idem_${crypto.randomUUID()}`);
+  const idempotencyKeyRef = useRef<string>(
+    `idem_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`}`
+  );
   const prevTmplStatusRef = useRef<string | undefined>(undefined);
   const notifiedTemplateRef = useRef<string | undefined>(undefined);
 

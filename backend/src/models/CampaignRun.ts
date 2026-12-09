@@ -32,6 +32,7 @@ export interface ICampaignRun extends Document {
   requestedSendAt: Date;
   actualStartedAt?: Date;
   completedAt?: Date;
+  senderDepartment?: string;
   confirmedBy: {
     userId: string;
     name: string;
@@ -85,6 +86,7 @@ const CampaignRunSchema = new Schema<ICampaignRun>(
     requestedSendAt: { type: Date, required: true, index: true },
     actualStartedAt: { type: Date, index: true },
     completedAt: { type: Date },
+    senderDepartment: String,
     confirmedBy: {
       userId: { type: String, required: true },
       name: { type: String, required: true },

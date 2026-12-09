@@ -25,6 +25,14 @@ pub enum SendOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub struct InboundMessage {
+    pub id: String,
+    pub text: String,
+    pub reply_context_id: Option<String>,
+    pub created: BsonDateTime,
+}
+
+#[derive(Debug, Clone)]
 pub struct TemplateCheckResult {
     pub status: String,
     pub rejection_reason: Option<String>,
@@ -723,6 +731,54 @@ impl WatiClient {
             }
         }
         None
+    }
+
+    /// Inbound messages (sent by the contact, not by us) from the WATI conversation with this number,
+    /// newest first. Used to pick up replies when no webhook reaches this server.
+    pub async fn fetch_inbound_messages(&self, phone_e164: &str) -> Option<Vec<InboundMessage>> {
+        if self.config.is_demo_mode()
+            || self.config.wati_api_base_url.is_empty()
+            || self.config.wati_api_token.is_empty()
+        {
+            return None;
+        }
+        let digits: String = phone_e164.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let url = format!("{}/api/v1/getMessages/{}?pageSize=20", self.config.wati_api_base_url, digits);
+        let resp = self.http.get(&url).bearer_auth(&self.config.wati_api_token).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let json_val: serde_json::Value = resp.json().await.ok()?;
+        let items = json_val.get("messages").and_then(|m| m.get("items")).and_then(|i| i.as_array())?;
+        Some(
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("eventType").and_then(|v| v.as_str()) == Some("message")
+                        && item.get("owner").and_then(|v| v.as_bool()) == Some(false)
+                })
+                .filter_map(|item| {
+                    let id = item.get("whatsappMessageId").and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| item.get("id").and_then(|v| v.as_str()))?
+                        .to_string();
+                    let created = item.get("created").and_then(|v| v.as_str())
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?;
+                    let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+                    Some(InboundMessage {
+                        id,
+                        text: if text.is_empty() && kind != "text" { format!("[{} message]", kind) } else { text },
+                        reply_context_id: item.get("replyContextId").and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                        created: BsonDateTime::from_millis(created.timestamp_millis()),
+                    })
+                })
+                .collect(),
+        )
     }
 }
 

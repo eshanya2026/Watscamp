@@ -8,7 +8,6 @@ use axum::response::IntoResponse;
 use axum::Json;
 use bson::{doc, DateTime as BsonDateTime, Document};
 use chrono::{DateTime, Utc};
-use futures::stream::TryStreamExt;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -352,93 +351,17 @@ async fn process_inbound_reply(
         tracing::info!(sender = %redact_phone(wa_id), "Processed STOP/UNSUBSCRIBE opt-out keyword");
     }
 
-    let rec_coll = ctx.db.collection::<Document>("runrecipients");
-    let replies_coll = ctx.db.collection::<Document>("inboundreplies");
-
     let provider_msg_id = wamid.unwrap_or_else(|| format!("inbound_{}", uuid::Uuid::new_v4()));
-
-    // Strict context-based attribution: NEVER guess when replyContextId is missing or ambiguous
-    let mut matched_recipient: Option<Document> = None;
-    let mut attribution_reason = "No verified replyContextId present in webhook payload.".to_string();
-
-    if let Some(ref ctx_id) = reply_context_id {
-        if let Ok(cursor) = rec_coll
-            .find(doc! {
-                "$or": [
-                    { "providerMessageId": ctx_id },
-                    { "localMessageId": ctx_id }
-                ]
-            })
-            .await
-        {
-            if let Ok(found) = cursor.try_collect::<Vec<Document>>().await {
-                if found.len() == 1 {
-                    matched_recipient = found.into_iter().next();
-                    attribution_reason = "Matched unique replyContextId to outbound message.".to_string();
-                } else if found.len() > 1 {
-                    attribution_reason = "Ambiguous replyContextId matched multiple outbound messages; left unattributed.".to_string();
-                } else {
-                    attribution_reason = "replyContextId did not match any known outbound campaign message.".to_string();
-                }
-            }
-        }
-    }
-
-    let reply_id = format!("rep_{}", uuid::Uuid::new_v4().simple());
-    if let Some(rec) = matched_recipient {
-        let run_id = rec.get_str("runId").unwrap_or("").to_string();
-        let campaign_id = rec.get_str("campaignId").unwrap_or("").to_string();
-        let rec_id = rec.get_str("recipientRecordId").unwrap_or("").to_string();
-        let emp_id = rec.get_str("employeeId").unwrap_or("").to_string();
-        let emp_name = rec.get_str("employeeName").unwrap_or(sender_name);
-        let dept = rec.get_str("departmentSnapshot").unwrap_or("");
-
-        let insert_res = replies_coll
-            .insert_one(doc! {
-                "replyId": &reply_id,
-                "providerMessageId": &provider_msg_id,
-                "runId": &run_id,
-                "campaignId": &campaign_id,
-                "runRecipientId": &rec_id,
-                "employeeId": &emp_id,
-                "employeeName": emp_name,
-                "departmentSnapshot": dept,
-                "attributionStatus": "attributed",
-                "attributionReason": &attribution_reason,
-                "replyContextId": reply_context_id.as_deref(),
-                "senderPhoneMasked": redact_phone(wa_id),
-                "senderName": emp_name,
-                "replyText": if text.is_empty() { "[Reply]" } else { &text },
-                "repliedAt": occurred_at,
-                "createdAt": BsonDateTime::now(),
-            })
-            .await;
-
-        if insert_res.is_ok() {
-            if rec.get_datetime("repliedAt").is_err() {
-                let _ = rec_coll
-                    .update_one(
-                        doc! { "recipientRecordId": &rec_id },
-                        doc! { "$set": { "repliedAt": occurred_at, "updatedAt": BsonDateTime::now() } },
-                    )
-                    .await;
-            }
-            let _ = recompute_run_metrics_and_completion(&ctx.db, &run_id).await;
-        }
-    } else {
-        let _ = replies_coll
-            .insert_one(doc! {
-                "replyId": &reply_id,
-                "providerMessageId": &provider_msg_id,
-                "attributionStatus": "unattributed",
-                "attributionReason": &attribution_reason,
-                "replyContextId": reply_context_id.as_deref(),
-                "senderPhoneMasked": redact_phone(wa_id),
-                "senderName": sender_name,
-                "replyText": if text.is_empty() { "[Inbound message]" } else { &text },
-                "repliedAt": occurred_at,
-                "createdAt": BsonDateTime::now(),
-            })
-            .await;
-    }
+    crate::replies::store_inbound_reply(
+        &ctx.db,
+        crate::replies::InboundReply {
+            provider_message_id: &provider_msg_id,
+            phone: wa_id,
+            text: &text,
+            reply_context_id: reply_context_id.as_deref(),
+            sender_name,
+            occurred_at,
+        },
+    )
+    .await;
 }

@@ -17,6 +17,7 @@ import { RunRecipientModel } from '../models/RunRecipient.js';
 import { ProviderTemplateModel } from '../models/ProviderTemplate.js';
 import { InboundReplyModel } from '../models/InboundReply.js';
 import { AuditLogModel } from '../models/AuditLog.js';
+import { UserActivityModel } from '../models/UserActivity.js';
 import { parseSelectionExpression } from '../utils/selectionParser.js';
 import { buildEmployeeFilterQuery, resolveAndValidateAudience } from '../services/audienceService.js';
 import {
@@ -38,7 +39,10 @@ import {
 } from '../services/ai/recipientAssistantService.js';
 import { compileMessageText, WatiAdapter } from '../services/wati/watiAdapter.js';
 import { getDashboardAndReportAnalytics, getLiveMonitorRuns } from '../services/reporting/reportingService.js';
-import { answerReportQuestion } from '../services/reporting/reportQaService.js';
+import { isCreatorRanking, questionPeriod } from '../services/reporting/operationalPlan.js';
+import { operationalReport } from '../services/reporting/operationalReport.js';
+import { answerReportQuestion, ReportUserContext } from '../services/reporting/reportQaService.js';
+import { CustomReportSpec, generateCustomReport } from '../services/reporting/customReportService.js';
 import {
   buildMatchedSpokenReply,
   detectSpokenLanguage,
@@ -49,7 +53,7 @@ import {
   VoiceLanguageMode,
   VoiceTtsProviderChoice,
 } from '../services/voice/voiceService.js';
-import { formatIstDisplay, parseLocalDateTimeToUtc } from '../utils/timezone.js';
+import { formatIstDisplay, parseLocalDateTimeToUtc, resolveDateRange } from '../utils/timezone.js';
 
 const router = Router();
 const campaignRunChanges = new Set<string>();
@@ -83,7 +87,8 @@ function sanitizeUserError(msg?: string): string | undefined {
 function recordDraftVersion(
   draft: ICampaignDraft,
   source: DraftVersionSnapshot['source'],
-  summary: string
+  summary: string,
+  editor?: { userId: string; name: string }
 ): void {
   if (!draft.heading.trim() && !draft.body.trim()) return;
   if (!Array.isArray(draft.draftVersions)) {
@@ -101,6 +106,8 @@ function recordDraftVersion(
     return;
   }
   draft.draftVersions.push({
+    editorId: editor?.userId,
+    editorName: editor?.name,
     versionNumber: draft.draftVersions.length + 1,
     revision: draft.canonicalRevision,
     prefix: draft.prefix || '',
@@ -1242,6 +1249,10 @@ router.patch('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Res
       draft.templateApprovedAt = synced.reviewedAt || new Date();
       draft.templateRejectionReason = synced.rejectionReason;
       draft.canonicalRevision += 1;
+      if (!draft.draftVersions.length && (beforeDraftSnapshot.heading || beforeDraftSnapshot.body)) {
+        draft.draftVersions.push({ ...beforeDraftSnapshot, versionNumber: 1, revision: draft.canonicalRevision - 1, source: 'ai_create', summary: 'Initial draft', createdAt: new Date().toISOString() });
+      }
+      recordDraftVersion(draft, 'manual_edit', 'Selected approved template', req.user!);
       fixedTemplateApplied = true;
       await CampaignModel.updateOne(
         { campaignId: draft.campaignId },
@@ -1304,7 +1315,7 @@ router.patch('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Res
     recordDraftVersion(
       draft,
       body.fromManualEditor ? 'manual_edit' : 'ai_edit',
-      body.fromManualEditor ? 'Manual edit in preview' : 'Updated draft'
+      body.fromManualEditor ? 'Manual edit in preview' : 'Updated draft', req.user!
     );
     await CampaignModel.updateOne(
       { campaignId: draft.campaignId },
@@ -1402,7 +1413,7 @@ async function processDraftChatTurn(params: {
       draft.awaitingConfirmation = true;
       draft.step = 'preview';
       clearDraftTemplateApproval(draft);
-      recordDraftVersion(draft, 'ai_edit', fix.summary || 'Applied AI spelling correction');
+      recordDraftVersion(draft, 'ai_edit', fix.summary || 'Applied AI spelling correction', user);
 
       for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
         if (draft.chatMessages[i].spellingFixOffer) {
@@ -1737,7 +1748,7 @@ async function processDraftChatTurn(params: {
       latestDraft.awaitingConfirmation = true;
       latestDraft.canonicalRevision += 1;
       clearDraftTemplateApproval(latestDraft);
-      recordDraftVersion(latestDraft, 'restore', `Reverted to Version #${targetVer.versionNumber}`);
+      recordDraftVersion(latestDraft, 'restore', `Reverted to Version #${targetVer.versionNumber}`, user);
       await CampaignModel.updateOne(
         { campaignId: latestDraft.campaignId },
         { $set: { title: latestDraft.title } }
@@ -1760,7 +1771,7 @@ async function processDraftChatTurn(params: {
     latestDraft.step = 'preview';
     latestDraft.canonicalRevision += 1;
     clearDraftTemplateApproval(latestDraft);
-    recordDraftVersion(latestDraft, isInitial ? 'ai_create' : 'ai_edit', isInitial ? 'Initial AI draft' : cleanMsg.slice(0, 80));
+    recordDraftVersion(latestDraft, isInitial ? 'ai_create' : 'ai_edit', isInitial ? 'Initial AI draft' : cleanMsg.slice(0, 80), user);
     await CampaignModel.updateOne(
       { campaignId: latestDraft.campaignId },
       { $set: { title: latestDraft.title } }
@@ -2255,7 +2266,7 @@ router.post('/drafts/:draftId/resolve-url-warning', authenticate, async (req: Au
     draft.step = 'preview';
     draft.awaitingConfirmation = true;
     clearDraftTemplateApproval(draft);
-    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery');
+    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery', req.user!);
     draft.chatMessages.push({
       id: `msg_${crypto.randomUUID().slice(0, 8)}`,
       role: 'assistant',
@@ -2378,7 +2389,15 @@ async function executeRecipientAssistantTurn(params: {
     draft.selectedEmployeeIds = Array.from(new Set(clientSelectedEmployeeIds.map(String)));
   }
 
-  const result = await processRecipientAssistantCommand({
+  const ranking = isCreatorRanking(commandEnglish)
+    ? await operationalReport(commandEnglish, {intent: 'creator_ranking', ...questionPeriod(commandEnglish)})
+    : undefined;
+  const result: Awaited<ReturnType<typeof processRecipientAssistantCommand>> = ranking ? {
+    replyText: [ranking.answer, ...(ranking.tablePreview || []).map(row => `${row.Login}: ${row.Campaigns}`)].join('\n'),
+    selectedEmployeeIds: draft.selectedEmployeeIds,
+    pendingState: draft.recipientPendingState ?? null,
+    uiEffect: { type: 'none' },
+  } : await processRecipientAssistantCommand({
     userMessage: commandEnglish,
     originalUserMessage: userDisplay,
     draft: {
@@ -2844,7 +2863,7 @@ router.post('/drafts/:draftId/resolve-url-warning', authenticate, async (req: Au
     draft.step = 'preview';
     draft.awaitingConfirmation = true;
     clearDraftTemplateApproval(draft);
-    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery');
+    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery', req.user!);
     draft.chatMessages.push({
       id: `msg_${crypto.randomUUID().slice(0, 8)}`,
       role: 'assistant',
@@ -2953,7 +2972,7 @@ router.post('/drafts/:draftId/versions/:versionNumber/restore', authenticate, as
   draft.pendingSpellingFix = null;
   draft.canonicalRevision += 1;
   clearDraftTemplateApproval(draft);
-  recordDraftVersion(draft, 'restore', `Selected Version #${target.versionNumber}`);
+  recordDraftVersion(draft, 'restore', `Selected Version #${target.versionNumber}`, req.user!);
 
   draft.chatMessages.push(
     {
@@ -3192,6 +3211,7 @@ router.post('/runs', authenticate, async (req: AuthRequest, res: Response) => {
       messageVersionId,
       title: draft.title,
       status: initialStatus,
+      senderDepartment: process.env[`${req.user!.role.toUpperCase().replace(/ /g, '_')}_DEPARTMENT`]?.trim() || undefined,
       requestedSendAt,
       confirmedBy: {
         userId: req.user!.userId,
@@ -3340,6 +3360,139 @@ router.get('/reports', authenticate, async (req: AuthRequest, res: Response) => 
   }
 });
 
+// Recipient status for the Reports page. Each list uses the same event-date and scope rules as the
+// KPI counts, so list lengths match the cards. "all" = everyone messaged (or failed) in the period,
+// newest status change first; "unread" = delivered in the period but not read yet.
+const RECIPIENT_LIST_METRICS = ['all', 'sent', 'delivered', 'read', 'unread', 'failed', 'replies'] as const;
+router.get('/reports/recipients', authenticate, async (req: AuthRequest, res: Response) => {
+  const metric = String(req.query.metric || 'all') as (typeof RECIPIENT_LIST_METRICS)[number];
+  if (!RECIPIENT_LIST_METRICS.includes(metric)) {
+    res.status(400).json({ success: false, message: 'Unknown report list.' });
+    return;
+  }
+  try {
+    const range = resolveDateRange({
+      range: req.query.range ? String(req.query.range) : 'this_month',
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+    });
+    const between = { $gte: range.startUtc, $lte: range.endUtc };
+    const department = req.query.department ? String(req.query.department) : undefined;
+    const campaignId = req.query.campaignId ? String(req.query.campaignId).trim() : undefined;
+    const scope = { ...(department && { departmentSnapshot: department }), ...(campaignId && { campaignId }) };
+    const recipientQueries: Record<Exclude<typeof metric, 'replies'>, Record<string, unknown>> = {
+      all: { ...scope, $or: [{ sentAt: between }, { failedAt: between }] },
+      sent: { ...scope, sentAt: between },
+      delivered: { ...scope, deliveredAt: between },
+      read: { ...scope, readAt: between },
+      unread: { ...scope, deliveredAt: between, readAt: null, failedAt: null },
+      failed: { ...scope, failedAt: between },
+    };
+    const replyQuery = { ...scope, attributionStatus: 'attributed', repliedAt: between };
+    const LIMIT = 2000;
+
+    const countEntries = await Promise.all([
+      ...Object.entries(recipientQueries).map(async ([key, q]) => [key, await RunRecipientModel.countDocuments(q)] as const),
+      InboundReplyModel.countDocuments(replyQuery).then((n) => ['replies', n] as const),
+    ]);
+    const counts = Object.fromEntries(countEntries);
+
+    if (metric === 'replies') {
+      const replies = await InboundReplyModel.find(replyQuery).sort({ repliedAt: -1 }).limit(LIMIT + 1).lean();
+      const titles = await runTitles(replies.map((r) => r.runId).filter((id): id is string => !!id));
+      res.json({
+        success: true, metric, counts, truncated: replies.length > LIMIT,
+        rows: replies.slice(0, LIMIT).map((r) => ({
+          id: r.replyId, employeeId: r.employeeId || '', employeeName: r.employeeName || r.senderName || 'Name unavailable',
+          department: r.departmentSnapshot || 'Unknown', designation: '', maskedPhone: r.senderPhoneMasked,
+          campaign: (r.runId && titles.get(r.runId)) || '', runId: r.runId || '', status: 'replied',
+          eventAtIst: formatIstDisplay(r.repliedAt), sentAtIst: '', deliveredAtIst: '', readAtIst: '', failedAtIst: '',
+          repliedAtIst: formatIstDisplay(r.repliedAt), replyText: r.replyText,
+        })),
+      });
+      return;
+    }
+
+    const field = metric === 'all' ? 'updatedAt' : metric === 'unread' ? 'deliveredAt' : `${metric}At`;
+    const recipients = await RunRecipientModel.find(recipientQueries[metric]).sort({ [field]: -1 }).limit(LIMIT + 1).lean();
+    const titles = await runTitles(recipients.map((r) => r.runId));
+    res.json({
+      success: true, metric, counts, truncated: recipients.length > LIMIT,
+      rows: recipients.slice(0, LIMIT).map((r) => {
+        const latest = metric === 'all'
+          ? [r.repliedAt, r.readAt, r.failedAt, r.deliveredAt, r.sentAt].find(Boolean)
+          : (r as unknown as Record<string, Date | undefined>)[field];
+        return {
+          id: r.recipientRecordId, employeeId: r.employeeId, employeeName: r.employeeName, department: r.departmentSnapshot,
+          designation: r.designationSnapshot, maskedPhone: r.maskedPhone, campaign: titles.get(r.runId) || '', runId: r.runId,
+          status: r.repliedAt && r.status !== 'failed' ? 'replied' : r.status, eventAtIst: formatIstDisplay(latest),
+          sentAtIst: formatIstDisplay(r.sentAt), deliveredAtIst: formatIstDisplay(r.deliveredAt),
+          readAtIst: formatIstDisplay(r.readAt), failedAtIst: formatIstDisplay(r.failedAt), repliedAtIst: formatIstDisplay(r.repliedAt),
+          failureReason: r.failedAt ? sanitizeUserError(r.lastError) || 'WhatsApp delivery failed' : undefined,
+          errorCode: r.failedAt ? r.lastErrorCode : undefined,
+          resendCount: r.resendCount || 0,
+          lastResentAtIst: formatIstDisplay(r.lastResentAt),
+          lastResentBy: r.lastResentBy,
+        };
+      }),
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err instanceof Error ? err.message : 'Unable to load the list.' });
+  }
+});
+
+// "Send again" for one failed recipient: reset it to pending with a fresh message id (so late receipts
+// for the failed attempt cannot attach to the new one) and reopen its run so the dispatcher sends it.
+router.post('/reports/recipients/:recipientRecordId/resend', authenticate, async (req: AuthRequest, res: Response) => {
+  const recipientRecordId = String(req.params.recipientRecordId);
+  const existing = await RunRecipientModel.findOne({ recipientRecordId }).select('runId employeeId status resendCount').lean();
+  if (!existing) {
+    res.status(404).json({ success: false, message: 'Recipient not found.' });
+    return;
+  }
+  if (existing.status !== 'failed') {
+    res.status(409).json({ success: false, message: 'Only failed messages can be sent again.' });
+    return;
+  }
+  const run = await CampaignRunModel.findOne({ runId: existing.runId }).select('status').lean();
+  if (!run || run.status === 'Cancelled') {
+    res.status(409).json({ success: false, message: 'This campaign run was cancelled, so its messages cannot be sent again.' });
+    return;
+  }
+  const now = new Date();
+  const attempt = (existing.resendCount || 0) + 1;
+  // Guarded on status: 'failed' so a double click cannot queue the same message twice.
+  const reset = await RunRecipientModel.findOneAndUpdate(
+    { recipientRecordId, status: 'failed' },
+    {
+      $set: {
+        status: 'pending', retryCount: 0, localMessageId: `${existing.runId}_${existing.employeeId}_r${attempt}`,
+        resendCount: attempt, lastResentAt: now, lastResentBy: req.user?.name || req.user?.userId || 'unknown',
+      },
+      $unset: {
+        failedAt: 1, sentAt: 1, deliveredAt: 1, readAt: 1, providerMessageId: 1, lastError: 1, lastErrorCode: 1,
+        failureCategory: 1, nextAttemptAt: 1, leaseUntil: 1, lastDeliveryPollAt: 1,
+      },
+    },
+    { new: true },
+  ).lean();
+  if (!reset) {
+    res.status(409).json({ success: false, message: 'This message is already being sent again.' });
+    return;
+  }
+  await CampaignRunModel.updateOne(
+    // Only finished runs need reopening; Scheduled/Queued runs will send the pending recipient when they start.
+    { runId: existing.runId, status: { $in: ['Completed', 'Partially failed', 'Needs attention'] } },
+    { $set: { status: 'Sending' }, $unset: { completedAt: 1, actionableError: 1 } },
+  );
+  res.json({ success: true, status: reset.status, resendCount: attempt });
+});
+
+async function runTitles(runIds: string[]): Promise<Map<string, string>> {
+  const runs = await CampaignRunModel.find({ runId: { $in: [...new Set(runIds)] } }).select('runId title').lean();
+  return new Map(runs.map((r) => [r.runId, r.title]));
+}
+
 router.get('/reports/runs/:runId', authenticate, async (req: AuthRequest, res: Response) => {
   const runId = String(req.params.runId);
   const run = await CampaignRunModel.findOne({ runId }).lean();
@@ -3407,8 +3560,130 @@ router.get('/reports/runs/:runId', authenticate, async (req: AuthRequest, res: R
   });
 });
 
+router.post('/activity/track', authenticate, async (req: AuthRequest, res: Response) => {
+  const { page, actionType, summary, durationSeconds, metadata } = req.body as {
+    page?: string;
+    actionType?: string;
+    summary?: string;
+    durationSeconds?: number;
+    metadata?: Record<string, unknown>;
+  };
+  if (!req.user) {
+    res.status(401).json({ success: false, message: 'Authentication required.' });
+    return;
+  }
+  const cleanSummary = String(summary || '').trim().slice(0, 300);
+  if (!cleanSummary) {
+    res.status(400).json({ success: false, message: 'Activity summary is required.' });
+    return;
+  }
+  try {
+    const doc = await UserActivityModel.create({
+      userId: req.user.userId,
+      userName: req.user.name,
+      userRole: req.user.role,
+      page: String(page || '/').slice(0, 120),
+      actionType: String(actionType || 'action').slice(0, 60),
+      summary: cleanSummary,
+      durationSeconds:
+        typeof durationSeconds === 'number' && Number.isFinite(durationSeconds) && durationSeconds >= 0
+          ? Math.round(durationSeconds)
+          : undefined,
+      metadata: metadata && typeof metadata === 'object' ? metadata : undefined,
+    });
+    res.json({ success: true, activityId: doc._id });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Unable to record activity.',
+    });
+  }
+});
+
+router.get('/activity/recent', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, message: 'Authentication required.' });
+    return;
+  }
+  const items = await UserActivityModel.find({ userId: req.user.userId })
+    .sort({ createdAt: -1 })
+    .limit(25)
+    .lean();
+  res.json({ success: true, activities: items });
+});
+
+router.post('/reports/export', authenticate, async (req: AuthRequest, res: Response) => {
+  const body = req.body as CustomReportSpec;
+  if (!body || !['excel', 'pdf', 'docx', 'csv', 'json'].includes(String(body.format))) {
+    res.status(400).json({ success: false, message: 'format must be excel, pdf, docx, csv, or json.' });
+    return;
+  }
+  try {
+    const result = await generateCustomReport({
+      mode: body.mode === 'comparison' ? 'comparison' : body.mode === 'user_activity' ? 'user_activity' : 'single',
+      format: body.format,
+      title: body.title,
+      campaignIds: Array.isArray(body.campaignIds) ? body.campaignIds.map(String).filter(Boolean) : undefined,
+      range: body.range,
+      from: body.from,
+      to: body.to,
+      department: body.department,
+      columns: Array.isArray(body.columns) ? body.columns : undefined,
+      tatUnit: body.tatUnit,
+      roundingMode: body.roundingMode,
+      roundingDecimals: body.roundingDecimals,
+      includeCharts: body.includeCharts,
+    });
+
+    if (req.user) {
+      await UserActivityModel.create({
+        userId: req.user.userId,
+        userName: req.user.name,
+        page: '/reports',
+        actionType: 'download_report',
+        summary: `Downloaded ${body.format.toUpperCase()} report (${body.mode || 'single'}): ${result.fileName}${body.from && body.to ? ` from ${body.from} to ${body.to}` : body.range ? ` (${body.range})` : ''}`,
+        metadata: {
+          format: body.format,
+          mode: body.mode || 'single',
+          fileName: result.fileName,
+          campaignIds: body.campaignIds,
+          range: body.range,
+          from: body.from,
+          to: body.to,
+          department: body.department,
+          tatUnit: body.tatUnit,
+          roundingMode: body.roundingMode,
+          roundingDecimals: body.roundingDecimals,
+          columns: body.columns,
+        },
+      }).catch(() => {});
+    }
+
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${result.fileName}"`);
+    res.setHeader('X-Report-Summary', encodeURIComponent(result.summaryText));
+    res.send(result.buffer);
+  } catch (err) {
+    res.status(400).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Unable to export custom report.',
+    });
+  }
+});
+
 router.post('/reports/ask', authenticate, async (req: AuthRequest, res: Response) => {
-  const { question, campaignId } = req.body as { question?: string; campaignId?: string };
+  const { question, campaignId, history, userContext } = req.body as {
+    question?: string;
+    campaignId?: string;
+    history?: unknown;
+    userContext?: ReportUserContext;
+  };
+  // Recent chat turns let follow-ups like "what about last month?" reuse the earlier question.
+  const chatHistory = (Array.isArray(history) ? history : [])
+    .filter((t): t is { question: unknown; answer: unknown } => !!t && typeof t === 'object')
+    .map(t => ({ question: String(t.question ?? '').slice(0, 500), answer: String(t.answer ?? '').slice(0, 1200) }))
+    .filter(t => t.question.trim())
+    .slice(-10);
   if (!question || !String(question).trim()) {
     res.status(400).json({ success: false, message: 'Please enter a reporting question.' });
     return;
@@ -3419,9 +3694,39 @@ router.post('/reports/ask', authenticate, async (req: AuthRequest, res: Response
           .select('campaignId title')
           .lean()
       : null;
+    if (campaignId && !selectedCampaign) {
+      res.status(404).json({ success: false, message: 'Selected campaign was not found.' });
+      return;
+    }
+
+    const dbActivities = req.user
+      ? await UserActivityModel.find({ userId: req.user.userId })
+          .sort({ createdAt: -1 })
+          .limit(15)
+          .lean()
+      : [];
+
+    const mergedContext: ReportUserContext = {
+      currentPage: userContext?.currentPage || '/reports',
+      pageTitle: userContext?.pageTitle || 'Reports',
+      pageState: userContext?.pageState || {},
+      recentActivities: [
+        ...(Array.isArray(userContext?.recentActivities) ? userContext.recentActivities : []),
+        ...dbActivities.map((a) => ({
+          timestampIst: a.createdAt ? new Date(a.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : '',
+          page: a.page,
+          actionType: a.actionType,
+          summary: a.summary,
+          metadata: a.metadata as Record<string, unknown> | undefined,
+        })),
+      ].slice(0, 20),
+    };
+
     const answer = await answerReportQuestion(
       String(question),
-      selectedCampaign ? { campaignId: selectedCampaign.campaignId, title: selectedCampaign.title } : undefined
+      selectedCampaign ? { campaignId: selectedCampaign.campaignId, title: selectedCampaign.title } : undefined,
+      chatHistory,
+      mergedContext
     );
     res.json({ success: true, ...answer });
   } catch (err) {

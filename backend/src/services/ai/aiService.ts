@@ -1,3 +1,4 @@
+import { operationalIntents, operationalIntent, questionPeriod } from '../reporting/operationalPlan.js';
 import { GoogleGenAI } from '@google/genai';
 import { DateTime } from 'luxon';
 import { z } from 'zod';
@@ -63,7 +64,9 @@ export interface ManualEditReviewResult {
 }
 
 export const ReportQuerySpecSchema = z.object({
+  allTime: z.boolean().optional(),
   intent: z.enum([
+    ...operationalIntents,
     'metric_by_department',
     'top_department_by_metric',
     'compare_campaigns',
@@ -200,7 +203,8 @@ Output JSON strictly matching schema.`;
 const SYSTEM_PROMPT_REPORT_PLAN = `You are a strict query planner for MAPIMS hospital WhatsApp campaign analytics.
 Translate the user's reporting question into a structured JSON query specification.
 You MUST NEVER write database queries, code, or fabricate numbers.
-Allowed intents:
+For operational questions use campaign_list (unique campaigns created, list/count), campaign_status (which campaigns/runs are completed, failed, needs attention, partially failed, cancelled, queued, or a status overview), campaign_details (full details of a named or selected campaign: creator, schedule, launch, completion, delivery counts), campaign_months (monthly creation counts and comparisons), launched_campaigns (sent or launched runs by launch date), scheduled_runs, live_runs, campaign_delivery (sent/delivered/read/failed/reply counts), reply_people (identified people who replied), read_every_message (people who read every message sent to them), recipient_departments (distinct campaigns delivered to a department), sender_departments, creator_ranking (which of the four logins created most campaigns), template_changes (saved edits and differences), creation_duration (elapsed creation to first confirmation), or recipient_assistant_usage (recipient AI turns and time between first and last turn). Use campaignSearch for a named campaign, department for recipient department, and allTime=true when no period was specified for these intents. Do not invent filters. Use the supplied local date to resolve months ago or named months.
+Other allowed intents:
 - "metric_by_department": e.g. "How many messages did Nursing read last month?"
 - "top_department_by_metric": e.g. "Which department had the most failed messages this week?"
 - "compare_campaigns": e.g. "Compare replies for the last three auditorium campaigns."
@@ -209,7 +213,7 @@ Allowed intents:
 - "unavailable": when asking for personal employee phone numbers, non-existent metrics, or private data.
 Allowed metrics: "sent", "read", "failed", "replies", "campaigns".
 Allowed dateRangePreset: "today", "yesterday", "this_week", "last_week", "this_month", "last_month", "this_year", "custom".
-Return JSON only with keys: intent, metric, dateRangePreset, customFrom, customTo, department, campaignSearch, limit, clarificationQuestion, unavailableReason.`;
+Return JSON only with keys: intent, allTime, metric, dateRangePreset, customFrom, customTo, department, campaignSearch, limit, clarificationQuestion, unavailableReason.`;
 
 function parseAiJsonString<T>(raw: string): T {
   const cleaned = raw
@@ -1379,6 +1383,11 @@ function runLocalDemoReportPlan(question: string, knownDepartments: string[]): R
     };
   }
 
+  const intent = operationalIntent(q);
+  if (intent) {
+    return { intent, ...questionPeriod(q), department: knownDepartments.find(d => lower.includes(d.toLowerCase())) };
+  }
+
   // Date range parsing
   let dateRangePreset: ReportQuerySpec['dateRangePreset'] = 'this_month';
   if (/\btoday\b/.test(lower)) dateRangePreset = 'today';
@@ -1476,61 +1485,119 @@ function runLocalDemoReportPlan(question: string, knownDepartments: string[]): R
   };
 }
 
+export interface ReportChatTurn {
+  question: string;
+  answer: string;
+}
+
+const FOLLOW_UP_CUE = /^(?:and|also|then|so|ok(?:ay)?|what about|how about|what of|same (?:for|but)|now|only|just|instead|but)\b[\s,]*/i;
+const REPORT_SUBJECT = /campaign|messages?|department|\bdept\b|repl|respond|\bread\b|seen|opened|fail|deliver|\bsent\b|send|schedul|\blive\b|running|template|draft|creat|login|recipient|employee|staff/i;
+const PERIOD_PHRASE = /\b(?:today|yesterday|tomorrow|(?:this|last|previous|past|next|current) (?:\d+ )?(?:days?|weeks?|months?|years?)|(?:\d+|one|two|three|four|five|six) months? (?:ago|before)|before month|(?:in |for |during )?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?: 20\d{2})?|(?:between |from )?\d{4}-\d{2}-\d{2}(?: (?:to|and) \d{4}-\d{2}-\d{2})?)\b/gi;
+
+/** Returns true when a question leans on earlier turns rather than standing alone. */
+export function isReportFollowUp(question: string): boolean {
+  const q = question.trim();
+  if (FOLLOW_UP_CUE.test(q)) return true;
+  if (/\b(it|that|those|them|these|this one|same|the above|previous answer)\b/i.test(q) && q.split(/\s+/).length <= 10) return true;
+  return !REPORT_SUBJECT.test(q) && q.split(/\s+/).length <= 6;
+}
+
+/** Deterministic merge for when no AI provider is available: carries the last question's subject forward. */
+export function mergeReportFollowUp(question: string, previousQuestion: string): string {
+  const follow = question.trim().replace(FOLLOW_UP_CUE, '').replace(/[?.!]+$/, '').trim();
+  if (!follow) return previousQuestion;
+  const prev = previousQuestion.trim().replace(/[?.!]+$/, '');
+  const newPeriod = follow.match(PERIOD_PHRASE);
+  if (newPeriod && follow.replace(PERIOD_PHRASE, '').replace(/\b(?:in|for|during)\b/gi, '').trim() === '') {
+    const base = prev.replace(PERIOD_PHRASE, '').replace(/\s+(?:in|for|during)\s*$/i, '').replace(/\s{2,}/g, ' ').trim();
+    return `${base} ${follow}?`;
+  }
+  return `${prev} ${follow}?`;
+}
+
+/**
+ * Rewrites a follow-up ("what about last month?", "and for Nursing?") into a standalone
+ * report question using the conversation so far. Standalone questions pass through unchanged.
+ */
+export async function resolveReportFollowUp(question: string, history: ReportChatTurn[]): Promise<string> {
+  const clean = question.trim();
+  if (!history.length || !isReportFollowUp(clean)) return clean;
+  const previous = history[history.length - 1].question;
+  if (!ENV.GEMINI_API_KEY && !ENV.GROQ_API_KEY) return mergeReportFollowUp(clean, previous);
+  try {
+    const { data } = await callWithFallback<unknown>(
+      'You rewrite follow-up questions in a hospital WhatsApp campaign reporting chat. Using the conversation history, rewrite the latest question into ONE standalone question that keeps every subject, metric, campaign, department and time period it still relies on from earlier turns, and replaces only what the latest question changes. If it already stands alone, return it unchanged. Do not answer it. Return JSON { "question": string }.',
+      JSON.stringify({ history: history.slice(-6), latestQuestion: clean }),
+      { type: 'object', properties: { question: { type: 'string' } }, required: ['question'] },
+    );
+    const rewritten = z.object({ question: z.string().min(1).max(500) }).parse(data).question.trim();
+    return rewritten || mergeReportFollowUp(clean, previous);
+  } catch {
+    return mergeReportFollowUp(clean, previous);
+  }
+}
+
 export async function planReportQuestionWithAi(params: {
   question: string;
   knownDepartments: string[];
 }): Promise<{ spec: ReportQuerySpec; providerUsed: 'gemini' | 'groq' | 'demo'; isDemoResponse: boolean }> {
-  const hasLiveKeys = Boolean(ENV.GEMINI_API_KEY || ENV.GROQ_API_KEY);
-  if (!hasLiveKeys) {
-    if (!ENV.DEMO_MODE) {
-      throw new Error('Report Q&A unavailable in Live Mode: configure GEMINI_API_KEY or GROQ_API_KEY.');
-    }
-    return {
-      spec: runLocalDemoReportPlan(params.question, params.knownDepartments),
-      providerUsed: 'demo',
-      isDemoResponse: true,
-    };
-  }
-
-  const prompt = JSON.stringify({
-    question: params.question,
-    knownDepartmentsSample: params.knownDepartments.slice(0, 60),
-    currentTimezone: ENV.APP_TIMEZONE,
+  const fallback = () => ({
+    spec: runLocalDemoReportPlan(params.question, params.knownDepartments),
+    providerUsed: 'demo' as const,
+    isDemoResponse: true,
   });
+  // Common report questions can be answered without provider latency or a generated query.
+  // Let the planner handle additional qualifiers such as comparisons and unparsed time windows.
+  const local = fallback();
+  const localOperational = operationalIntents.some(intent => intent === local.spec.intent);
+  const qualified = /\b(between|except|excluding|only|since|until|quarter|annual|yearly|weekly|daily|per day|trend|versus|vs|by month|each month|per month|first \d+|top \d+|last \d+ days?)\b/i.test(params.question);
+  if (localOperational && (!qualified || local.spec.intent === 'campaign_months')) return local;
+  if ((!ENV.GEMINI_API_KEY && !ENV.GROQ_API_KEY) || /(?:phone|mobile|whatsapp)\s*(?:numbers?|contacts?)|full\s*directory|list\s*all\s*employees/i.test(params.question)) return fallback();
+  try {
+    const prompt = JSON.stringify({
+      question: params.question,
+      knownDepartmentsSample: params.knownDepartments.slice(0, 60),
+      currentLocalDate: DateTime.now().setZone(getAppTimezone()).toISODate(),
+      currentTimezone: ENV.APP_TIMEZONE,
+    });
 
-  const { data, provider } = await callWithFallback<unknown>(SYSTEM_PROMPT_REPORT_PLAN, prompt, {
-    type: 'object',
-    properties: {
-      intent: {
-        type: 'string',
-        enum: ['metric_by_department', 'top_department_by_metric', 'compare_campaigns', 'summary', 'clarify', 'unavailable'],
+    const { data, provider } = await callWithFallback<unknown>(SYSTEM_PROMPT_REPORT_PLAN, prompt, {
+      type: 'object',
+      properties: {
+        intent: {
+          type: 'string',
+          enum: [...operationalIntents, 'metric_by_department', 'top_department_by_metric', 'compare_campaigns', 'summary', 'clarify', 'unavailable'],
+        },
+        allTime: { type: 'boolean' },
+        metric: { type: 'string', enum: ['sent', 'read', 'failed', 'replies', 'campaigns'] },
+        dateRangePreset: {
+          type: 'string',
+          enum: ['today', 'yesterday', 'this_week', 'last_week', 'this_month', 'last_month', 'this_year', 'custom'],
+        },
+        customFrom: { type: 'string' },
+        customTo: { type: 'string' },
+        department: { type: 'string' },
+        campaignSearch: { type: 'string' },
+        limit: { type: 'integer' },
+        clarificationQuestion: { type: 'string' },
+        unavailableReason: { type: 'string' },
       },
-      metric: { type: 'string', enum: ['sent', 'read', 'failed', 'replies', 'campaigns'] },
-      dateRangePreset: {
-        type: 'string',
-        enum: ['today', 'yesterday', 'this_week', 'last_week', 'this_month', 'last_month', 'this_year', 'custom'],
-      },
-      customFrom: { type: 'string' },
-      customTo: { type: 'string' },
-      department: { type: 'string' },
-      campaignSearch: { type: 'string' },
-      limit: { type: 'integer' },
-      clarificationQuestion: { type: 'string' },
-      unavailableReason: { type: 'string' },
-    },
-    required: ['intent', 'dateRangePreset'],
-  });
+      required: ['intent', 'dateRangePreset'],
+    });
 
-  const cleanedSpec: Record<string, unknown> = {};
-  if (data && typeof data === 'object') {
-    for (const [k, v] of Object.entries(data as Record<string, unknown>)) {
-      if (v !== null && v !== undefined && v !== '') {
-        cleanedSpec[k] = v;
+    const cleanedSpec: Record<string, unknown> = {};
+    if (data && typeof data === 'object') {
+      for (const [k, v] of Object.entries(data as Record<string, unknown>)) {
+        if (v !== null && v !== undefined && v !== '') {
+          cleanedSpec[k] = v;
+        }
       }
     }
+    const parsed = ReportQuerySpecSchema.parse(cleanedSpec);
+    return { spec: parsed, providerUsed: provider, isDemoResponse: false };
+  } catch {
+    return fallback();
   }
-  const parsed = ReportQuerySpecSchema.parse(cleanedSpec);
-  return { spec: parsed, providerUsed: provider, isDemoResponse: false };
 }
 
 export async function explainReportAnswerWithAi(params: {
@@ -1541,9 +1608,6 @@ export async function explainReportAnswerWithAi(params: {
 }): Promise<{ answer: string; providerUsed: 'gemini' | 'groq' | 'demo'; isDemoResponse: boolean }> {
   const hasLiveKeys = Boolean(ENV.GEMINI_API_KEY || ENV.GROQ_API_KEY);
   if (!hasLiveKeys) {
-    if (!ENV.DEMO_MODE) {
-      throw new Error('Report explanation unavailable in Live Mode: configure GEMINI_API_KEY or GROQ_API_KEY.');
-    }
     return {
       answer: formatDeterministicReportAnswer(params.computedResults, params.interpretedPeriod),
       providerUsed: 'demo',

@@ -276,6 +276,75 @@ body {
   animation: metric-pop 320ms var(--ease-ui) both;
 }
 
+/* Reports: a recipient row whose status just changed, and the "+N" bump on a live count */
+@keyframes row-flash {
+  0% { background-color: #fff6d6; }
+  100% { background-color: transparent; }
+}
+.anim-row-flash > td {
+  animation: row-flash 2.4s ease-out both;
+}
+
+@keyframes count-bump {
+  0% { opacity: 0; transform: translateY(6px); }
+  15%, 70% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(-8px); }
+}
+.anim-count-bump {
+  animation: count-bump 2.2s var(--ease-ui) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-row-flash > td, .anim-count-bump { animation: none; }
+}
+
+/* Ask AI robot eyes: open with a blink (sometimes a double blink); happy ^^ eyes while hovered */
+@keyframes cora-blink {
+  0%, 44%, 50%, 90%, 94%, 100% { transform: scaleY(1); }
+  46%, 48% { transform: scaleY(0.08); }
+  91.5%, 92.5% { transform: scaleY(0.08); }
+}
+.cora-robot .cora-eye {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: cora-blink 4.2s ease-in-out infinite;
+}
+.cora-robot .cora-eyes-happy { opacity: 0; }
+.cora-robot .cora-eyes-open, .cora-robot .cora-eyes-happy { transition: opacity 0.18s ease; }
+.group:hover .cora-robot .cora-eyes-open, .group:focus-visible .cora-robot .cora-eyes-open { opacity: 0; }
+.group:hover .cora-robot .cora-eyes-happy, .group:focus-visible .cora-robot .cora-eyes-happy { opacity: 1; }
+
+/* Ask AI orb: the robot and the close X spin in as they swap */
+@keyframes cora-orb-swap {
+  from { transform: rotate(-90deg) scale(0.6); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+.cora-orb-swap {
+  animation: cora-orb-swap 0.28s cubic-bezier(0.2, 0.8, 0.3, 1.2) backwards;
+}
+
+/* Ask AI launcher: soft pulsing glow behind the logo orb, and a waving hand in its greeting */
+@keyframes cora-orb-glow {
+  0% { transform: scale(1); opacity: 0.45; }
+  100% { transform: scale(1.55); opacity: 0; }
+}
+.cora-orb-glow {
+  animation: cora-orb-glow 2.4s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
+}
+.cora-orb-glow-late {
+  animation-delay: 1.2s;
+}
+
+@keyframes cora-wave {
+  0%, 60%, 100% { transform: rotate(0deg); }
+  15%, 45% { transform: rotate(16deg); }
+  30% { transform: rotate(-8deg); }
+}
+.group:hover .cora-wave, .group:focus-visible .cora-wave {
+  animation: cora-wave 1.2s ease-in-out 1;
+  transform-origin: 70% 80%;
+}
+
 .login-connection-signal {
   opacity: 0;
   stroke-dasharray: 16 84;

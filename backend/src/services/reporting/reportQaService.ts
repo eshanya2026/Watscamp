@@ -1,12 +1,23 @@
+import { GoogleGenAI } from '@google/genai';
+import { ENV } from '../../config/env.js';
+import { operationalIntents } from './operationalPlan.js';
+import { operationalReport } from './operationalReport.js';
 import { EmployeeModel } from '../../models/Employee.js';
+import { CampaignModel } from '../../models/Campaign.js';
 import { CampaignRunModel } from '../../models/CampaignRun.js';
 import { CAMPAIGN_RULES } from '../../config/rules.js';
 import { formatIstDisplay, resolveDateRange } from '../../utils/timezone.js';
 import { getDashboardAndReportAnalytics } from './reportingService.js';
-import { explainReportAnswerWithAi, planReportQuestionWithAi, ReportQuerySpec } from '../ai/aiService.js';
+import { explainReportAnswerWithAi, planReportQuestionWithAi, ReportChatTurn, ReportQuerySpec, resolveReportFollowUp } from '../ai/aiService.js';
+import { DownloadActionSpec, handleSpecialReportRequest, ReportUserContext } from './reportAiController.js';
+import { buildActivitySummaryBundle, formatDurationHuman } from './activityReportService.js';
+
+export type { ReportUserContext };
 
 export interface ReportQaResponse {
   question: string;
+  /** The standalone question actually answered, when a follow-up was rewritten using chat history. */
+  resolvedQuestion?: string;
   needsClarification: boolean;
   clarificationQuestion?: string;
   suggestions?: string[];
@@ -20,18 +31,161 @@ export interface ReportQaResponse {
   };
   interpretedFilters: string[];
   tablePreview?: Array<Record<string, string | number>>;
-  providerUsed: 'gemini' | 'groq' | 'demo';
+  downloadAction?: DownloadActionSpec;
+  providerUsed: 'gemini' | 'groq' | 'demo' | 'database';
   isDemoResponse: boolean;
+}
+
+async function inferCampaignFromHistory(
+  history: ReportChatTurn[]
+): Promise<{ campaignId: string; title: string } | undefined> {
+  if (!history.length) return undefined;
+  const campaigns = await CampaignModel.find({ deletedAt: null })
+    .sort({ createdAt: -1 })
+    .select('campaignId title')
+    .lean();
+  if (!campaigns.length) return undefined;
+
+  // Scan newest turn first (both answer and question) for any campaign title or ID
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const combined = `${history[i].answer || ''} ${history[i].question || ''}`.toLowerCase();
+    const byId = campaigns.find((c) => combined.includes(c.campaignId.toLowerCase()));
+    if (byId) return { campaignId: byId.campaignId, title: byId.title };
+    const byTitle = campaigns
+      .filter((c) => c.title.trim().length >= 3)
+      .sort((a, b) => b.title.length - a.title.length)
+      .find((c) => combined.includes(c.title.toLowerCase()));
+    if (byTitle) return { campaignId: byTitle.campaignId, title: byTitle.title };
+  }
+  return undefined;
 }
 
 export async function answerReportQuestion(
   question: string,
   campaign?: { campaignId: string; title: string },
+  history: ReportChatTurn[] = [],
+  userContext?: ReportUserContext,
 ): Promise<ReportQaResponse> {
-  const cleanQuestion = question.trim();
-  if (!cleanQuestion) {
+  let asked = question.trim();
+  if (!asked) {
     throw new Error('Please enter a question about your campaign reports.');
   }
+
+  // If user is answering a campaign-selection prompt ("quality campaign" right after "Select the campaign..."),
+  // combine it with the original question so they don't have to retype the whole question!
+  const lastTurn = history.at(-1);
+  if (
+    lastTurn &&
+    /select the campaign in the report filter|give its exact title/i.test(lastTurn.answer || '') &&
+    asked.split(/\s+/).length <= 4 &&
+    !/^(who|what|which|how|why|when|where|export|download|compare)\b/i.test(asked)
+  ) {
+    asked = `${lastTurn.question} (for campaign ${asked})`;
+  }
+
+  const effectiveCampaign = campaign || (await inferCampaignFromHistory(history));
+
+  const special = await handleSpecialReportRequest({
+    question: asked,
+    campaign: effectiveCampaign,
+    history,
+    userContext,
+  });
+  if (special.handled && special.answer) {
+    const resolvedRange = resolveDateRange({ range: 'this_month' });
+    return {
+      question: asked,
+      needsClarification: false,
+      dataAvailable: true,
+      answer: special.answer,
+      interpretedPeriod: {
+        label: resolvedRange.label,
+        fromDate: resolvedRange.fromDate,
+        toDate: resolvedRange.toDate,
+        timezone: resolvedRange.timezone,
+      },
+      interpretedFilters: special.interpretedFilters || [],
+      tablePreview: special.tablePreview,
+      downloadAction: special.downloadAction,
+      suggestions: special.suggestions,
+      providerUsed: special.providerUsed || 'gemini',
+      isDemoResponse: false,
+    };
+  }
+
+  const cleanQuestion = await resolveReportFollowUp(asked, history);
+  if (cleanQuestion === asked) return answerStandaloneQuestion(asked, effectiveCampaign);
+  const response = await answerStandaloneQuestion(cleanQuestion, effectiveCampaign);
+  return {
+    ...response,
+    question: asked,
+    resolvedQuestion: cleanQuestion,
+    interpretedFilters: [`Understood as: "${cleanQuestion}"`, ...response.interpretedFilters],
+  };
+}
+
+async function humanizeOperationalResponse(
+  question: string,
+  response: ReportQaResponse
+): Promise<ReportQaResponse> {
+  if (!response.dataAvailable || response.needsClarification) return response;
+  const rows = (response.tablePreview || []).slice(0, 6);
+  const tamil = /[\u0B80-\u0BFF]/.test(question);
+
+  if (ENV.GEMINI_API_KEY) {
+    try {
+      const ai = new GoogleGenAI({ apiKey: ENV.GEMINI_API_KEY });
+      const res = await ai.models.generateContent({
+        model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+        contents: JSON.stringify({
+          userQuestion: question,
+          rawSummary: response.answer,
+          period: response.interpretedPeriod,
+          filters: response.interpretedFilters,
+          sampleRows: rows,
+        }),
+        config: {
+          systemInstruction: `You are CORA AI for APH Connect. Rewrite the raw database summary into a clear, natural, conversational answer in 1 to 3 proper sentences using ONLY the exact numbers, names, dates, and rows provided. Do NOT use markdown asterisks (**), pipes (|), or bullet symbols. ${
+            tamil ? 'Reply in Tamil script mixed with English technical words (no Tanglish).' : 'Reply in clear English.'
+          }`,
+          temperature: 0.2,
+        },
+      });
+      const text = res.text?.replace(/\*\*/g, '').trim();
+      if (text) return { ...response, answer: text };
+    } catch {
+      // fall through to deterministic sentence expansion
+    }
+  }
+
+  if (rows.length > 0 && response.answer.length < 80) {
+    const details = rows
+      .slice(0, 3)
+      .map((r) => {
+        const vals = Object.entries(r)
+          .filter(([k]) => k.toLowerCase() !== 'id')
+          .slice(0, 3)
+          .map(([, v]) => String(v));
+        return vals.length > 1 ? `${vals[0]} (${vals.slice(1).join(', ')})` : vals[0] || '';
+      })
+      .filter(Boolean)
+      .join(', ');
+    const moreCount = (response.tablePreview?.length || 0) - 3;
+    const base = response.answer.replace(/\.$/, '');
+    return {
+      ...response,
+      answer: `${base} during ${response.interpretedPeriod.label}, including ${details}${
+        moreCount > 0 ? `, and ${moreCount} more` : ''
+      }.`,
+    };
+  }
+  return response;
+}
+
+async function answerStandaloneQuestion(
+  cleanQuestion: string,
+  campaign?: { campaignId: string; title: string },
+): Promise<ReportQaResponse> {
 
   const knownDepartments = await EmployeeModel.distinct('department');
   const plan = await planReportQuestionWithAi({
@@ -40,6 +194,37 @@ export async function answerReportQuestion(
   });
 
   const spec: ReportQuerySpec = plan.spec;
+  if (operationalIntents.some(intent => intent === spec.intent)) {
+    const opRes = await humanizeOperationalResponse(cleanQuestion, await operationalReport(cleanQuestion, spec, campaign));
+    if (opRes.dataAvailable && !opRes.needsClarification && !opRes.downloadAction && (campaign || (opRes.tablePreview && opRes.tablePreview.length > 0))) {
+      const qLower = cleanQuestion.toLowerCase();
+      const preferredFmt = /\bpdf\b/.test(qLower)
+        ? 'pdf'
+        : /\b(word|docx)\b/.test(qLower)
+        ? 'docx'
+        : /\bcsv\b/.test(qLower)
+        ? 'csv'
+        : 'excel';
+      const isActivityOrCreator = ['top_creators', 'creator_campaigns'].includes(spec.intent);
+      opRes.downloadAction = {
+        spec: isActivityOrCreator
+          ? { mode: 'user_activity', format: preferredFmt }
+          : {
+              mode: 'single',
+              format: preferredFmt,
+              campaignIds: campaign ? [campaign.campaignId] : undefined,
+              range: spec.dateRangePreset === 'last_month' || spec.dateRangePreset === 'last_week' ? 'custom' : spec.dateRangePreset,
+              from: opRes.interpretedPeriod.fromDate || undefined,
+              to: opRes.interpretedPeriod.toDate || undefined,
+              department: spec.department,
+              includeCharts: true,
+            },
+        label: `Download Report (${preferredFmt === 'docx' ? 'Word' : preferredFmt.toUpperCase()})`,
+        format: preferredFmt,
+      };
+    }
+    return opRes;
+  }
   const resolvedRange = resolveDateRange({
     range: spec.dateRangePreset,
     from: spec.customFrom,
@@ -62,15 +247,27 @@ export async function answerReportQuestion(
   if (spec.metric) interpretedFilters.push(`Metric: ${spec.metric}`);
 
   if (spec.intent === 'unavailable') {
+    const bundle = await buildActivitySummaryBundle().catch(() => null);
+    const topUser = bundle?.users.find((u) => u.campaignsCreated > 0);
+    const topDept = bundle?.departments[0];
+    const helpfulSummary = [
+      topUser
+        ? `Top campaign creator: **${topUser.name} (${topUser.role})** (${topUser.campaignsCreated} campaigns, creation time ${formatDurationHuman(topUser.campaignCreationSeconds)}).`
+        : '',
+      topDept ? `Top department: **${topDept.department}** (${topDept.campaignCount} campaigns).` : '',
+      'You can ask me about any screen (Dashboard, Campaigns, Live Monitor, Employees, Reports, Settings), which login created any campaign, per-screen time spent, or export reports in PDF, Excel, Word (.docx), CSV, or JSON.',
+    ]
+      .filter(Boolean)
+      .join(' ');
     return {
       question: cleanQuestion,
       needsClarification: false,
-      dataAvailable: false,
-      answer: spec.unavailableReason || 'That information is not available in campaign reporting.',
+      dataAvailable: true,
+      answer: helpfulSummary,
       interpretedPeriod,
       interpretedFilters,
       providerUsed: plan.providerUsed,
-      isDemoResponse: plan.isDemoResponse,
+      isDemoResponse: false,
     };
   }
 

@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { ReportChat } from './ReportChat';
 
 const NAV_ITEMS = [
   { label: 'Dashboard', to: '/dashboard', icon: LayoutDashboard },
@@ -273,6 +274,7 @@ export function Layout() {
           <Outlet />
         </div>
       </main>
+      <ReportChat />
     </div>
   );
 }
