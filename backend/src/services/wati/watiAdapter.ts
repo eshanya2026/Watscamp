@@ -464,10 +464,12 @@ export class WatiAdapter {
       customParams: [],
     };
     if (hasMediaHeader && input.mediaAttachment) {
+      const rawMediaUrl = input.mediaAttachment.url.trim();
+      const baseOrigin = (ENV.FRONTEND_ORIGIN || 'http://localhost:1006').replace(/\/$/, '');
+      const resolvedMediaUrl = rawMediaUrl.startsWith('/') ? `${baseOrigin}${rawMediaUrl}` : rawMediaUrl;
       payload.header = {
         type: input.mediaAttachment.kind.toUpperCase(),
-        mediaHeaderId: input.mediaAttachment.url,
-        link: input.mediaAttachment.url,
+        link: resolvedMediaUrl,
       };
     } else if (header) {
       payload.header = { type: 'TEXT', text: header };

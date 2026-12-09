@@ -3131,18 +3131,26 @@ router.post('/runs', authenticate, async (req: AuthRequest, res: Response) => {
       });
     }
   } else {
-    templateResolution = await WatiAdapter.resolveOrSubmitTemplate({
-      prefix: draft.prefix || '',
-      title: draft.title,
-      heading: draft.heading,
-      body: draft.body,
-      footer: draft.footer,
-      templateMode: draft.templateMode,
-      fixedTemplateName: draft.fixedTemplateName,
-      mediaAttachment: draft.mediaAttachment || null,
-      demoSimulatePending: WatiAdapter.isDemoMode() ? input.demoSimulatePending : undefined,
-      demoApprovalDelayMs: WatiAdapter.isDemoMode() ? input.demoApprovalDelayMs : undefined,
-    });
+    try {
+      templateResolution = await WatiAdapter.resolveOrSubmitTemplate({
+        prefix: draft.prefix || '',
+        title: draft.title,
+        heading: draft.heading,
+        body: draft.body,
+        footer: draft.footer,
+        templateMode: draft.templateMode,
+        fixedTemplateName: draft.fixedTemplateName,
+        mediaAttachment: draft.mediaAttachment || null,
+        demoSimulatePending: WatiAdapter.isDemoMode() ? input.demoSimulatePending : undefined,
+        demoApprovalDelayMs: WatiAdapter.isDemoMode() ? input.demoApprovalDelayMs : undefined,
+      });
+    } catch (err) {
+      res.status(400).json({
+        success: false,
+        message: err instanceof Error ? err.message : 'Unable to submit WhatsApp template to Meta/WATI.',
+      });
+      return;
+    }
 
     messageVersionId = `mver_${crypto.randomUUID().slice(0, 12)}`;
     await MessageVersionModel.create({
