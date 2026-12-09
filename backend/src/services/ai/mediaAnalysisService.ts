@@ -59,8 +59,8 @@ export function detectUrlUtilityRisk(text: string): UrlUtilityRiskResult {
 
   const hasShortener = bodyUrls.some((u) => /\b(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl|rb\.gy|cutt\.ly|forms\.gle)\b/i.test(u));
   const reason = hasShortener
-    ? 'Shortened or external form/web links in the message body are frequently flagged by Meta as Marketing templates, which can block or limit delivery.'
-    : 'External website links in the message body can cause Meta to categorize this template as Marketing instead of Utility, meaning it may not deliver to all staff members.';
+    ? 'Using shortened or external web links in the template will not get 100% delivery — Meta may block it.'
+    : 'Using a link in the template will not get 100% delivery — Meta may block it from reaching all staff.';
 
   return {
     hasRiskyUrl: true,

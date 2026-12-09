@@ -1789,11 +1789,11 @@ async function processDraftChatTurn(params: {
         reason: urlRisk.reason,
         adjustedSuggestion: {
           body: cleanedBody,
-          summary: 'Removed external link so Meta classifies as 100% Utility',
+          summary: 'Removed link for 100% delivery without Meta blocking',
         },
       };
       latestDraft.awaitingConfirmation = false;
-      finalAssistantMessage = `⚠️ Heads up: This campaign has a URL/link (${urlRisk.urls.join(', ')}). ${urlRisk.reason} Do you want to proceed with the link, or should I adjust the template for 100% Utility delivery so Meta won’t block it?`;
+      finalAssistantMessage = `⚠️ Heads up: This message has a link (${urlRisk.urls.join(', ')}). ${urlRisk.reason} Do you want to keep the link and proceed, or should I adjust the template for 100% delivery so Meta won’t block it?`;
       latestDraft.chatMessages.push(userChatMsg, {
         id: assistantMsgId,
         role: 'assistant' as const,

@@ -1970,7 +1970,7 @@ export function CampaignWorkspacePage() {
                       onClick={() => void handleResolveUrlWarning('adjust')}
                       className="btn-primary h-8 px-3 text-[12.5px]"
                     >
-                      Adjust for 100% Utility delivery
+                      Adjust for 100% delivery
                     </button>
                     <button
                       type="button"
