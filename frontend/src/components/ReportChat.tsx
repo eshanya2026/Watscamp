@@ -30,12 +30,6 @@ interface Turn {
   error?: string;
 }
 
-// The period line is noise in chat; keep the other filters (campaign, department, "Understood as").
-function visibleFilters(answer: Answer) {
-  const label = answer.interpretedPeriod?.label;
-  return answer.interpretedFilters.filter(f => !f.startsWith('Period:') && !(label && f.startsWith(label)));
-}
-
 const ASSISTANT_NAME = 'CORA AI';
 const CHAT_STORAGE_KEY = 'aph_connect_cora_chat_v1';
 
@@ -205,9 +199,6 @@ export function ReportChat({ campaignId, campaignTitle }: { campaignId?: string;
                 <div className="min-w-0 break-words rounded-2xl rounded-bl-sm border border-[#DCE7E2] bg-white px-3 py-2.5">
                   {turn.answer ? <>
                     <p className="whitespace-pre-line">{turn.answer.answer.replace(/\*\*/g, '')}</p>
-                    {(visibleFilters(turn.answer).length > 0 || turn.answer.isDemoResponse) && (
-                      <p className="mt-2 text-xs text-[#52675E]">{[...visibleFilters(turn.answer), ...(turn.answer.isDemoResponse ? ['Local demo'] : [])].join(' · ')}</p>
-                    )}
                     {turn.answer.downloadAction && (
                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                         {(
