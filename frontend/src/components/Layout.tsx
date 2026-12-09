@@ -274,7 +274,8 @@ export function Layout() {
           <Outlet />
         </div>
       </main>
-      <ReportChat />
+      {!location.pathname.startsWith('/campaigns/new') &&
+        !location.pathname.startsWith('/campaigns/draft') && <ReportChat />}
     </div>
   );
 }
