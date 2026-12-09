@@ -463,14 +463,17 @@ export class WatiAdapter {
       buttons: [],
       customParams: [],
     };
+    let mediaParam: { paramName: string; paramValue: string } | null = null;
     if (hasMediaHeader && input.mediaAttachment) {
       const rawMediaUrl = input.mediaAttachment.url.trim();
       const baseOrigin = (ENV.FRONTEND_ORIGIN || 'http://localhost:1006').replace(/\/$/, '');
       const resolvedMediaUrl = rawMediaUrl.startsWith('/') ? `${baseOrigin}${rawMediaUrl}` : rawMediaUrl;
+      mediaParam = { paramName: '1', paramValue: resolvedMediaUrl };
       payload.header = {
         type: input.mediaAttachment.kind.toUpperCase(),
-        link: resolvedMediaUrl,
+        link: '{{1}}',
       };
+      payload.customParams = [mediaParam];
     } else if (header) {
       payload.header = { type: 'TEXT', text: header };
     }
@@ -490,6 +493,7 @@ export class WatiAdapter {
 
     const json = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     if (!response.ok || (json.ok === false && !json.result)) {
+      console.error('[WATI Template Submit Error]', JSON.stringify({ submitUrl, payload, status: response.status, json }));
       const errDetail =
         (json.error as { message?: string })?.message ||
         (json.message as string) ||
@@ -514,7 +518,7 @@ export class WatiAdapter {
           headerText: input.heading || undefined,
           body: input.body,
           footer: input.footer || undefined,
-          customParams: [],
+          customParams: mediaParam ? [mediaParam] : [],
           isFixedTemplate: false,
           contentHash,
           mode: 'live',
@@ -529,7 +533,7 @@ export class WatiAdapter {
       status: submitted.status,
       rejectionReason: submitted.rejectionReason,
       compiledText,
-      parameters: [],
+      parameters: mediaParam ? [{ name: mediaParam.paramName, value: mediaParam.paramValue }] : [],
       contentHash,
       reusedExisting: false,
     };
