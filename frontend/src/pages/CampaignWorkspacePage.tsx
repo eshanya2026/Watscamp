@@ -2376,20 +2376,7 @@ export function CampaignWorkspacePage() {
     </div>
   ) : null;
 
-  // STEP 1: Initial Chat-Only View (before any draft exists)
-  if (draft.step === 'chat' && !hasDraftMessage) {
-    return (
-      <div>
-        {workspaceHeader}
-        <div className="max-w-[760px] mx-auto anim-rise">
-          {chatPanel(`h-[calc(100dvh-170px)] min-h-[320px] ${workspaceHeight}`)}
-        </div>
-        {uploadModal}
-      </div>
-    );
-  }
-
-  // STEP 2: 60% Chat / 40% Phone Preview Split (or Chat/Preview Tabs below 1024px)
+  // STEP 1 & 2: 60% Chat / 40% Phone Preview Split (or Chat/Preview Tabs below 1024px)
   if (draft.step === 'chat' || draft.step === 'preview') {
     return (
       <div>
