@@ -1,5 +1,5 @@
 /**
- * The Ask AI robot, drawn as SVG (traced from report-ai-bot.png) so its eyes can move:
+ * The CORA AI robot, drawn as SVG (traced from report-ai-bot.png) so its eyes can move:
  * open eyes that blink every few seconds, switching to the happy ^^ eyes when the parent
  * `.group` is hovered or focused. Animations live in index.css (cora-blink).
  */

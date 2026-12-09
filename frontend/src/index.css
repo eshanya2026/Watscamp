@@ -298,7 +298,7 @@ body {
   .anim-row-flash > td, .anim-count-bump { animation: none; }
 }
 
-/* Ask AI robot eyes: open with a blink (sometimes a double blink); happy ^^ eyes while hovered */
+/* CORA AI robot eyes: open with a blink (sometimes a double blink); happy ^^ eyes while hovered */
 @keyframes cora-blink {
   0%, 44%, 50%, 90%, 94%, 100% { transform: scaleY(1); }
   46%, 48% { transform: scaleY(0.08); }
@@ -314,7 +314,7 @@ body {
 .group:hover .cora-robot .cora-eyes-open, .group:focus-visible .cora-robot .cora-eyes-open { opacity: 0; }
 .group:hover .cora-robot .cora-eyes-happy, .group:focus-visible .cora-robot .cora-eyes-happy { opacity: 1; }
 
-/* Ask AI orb: the robot and the close X spin in as they swap */
+/* CORA AI orb: the robot and the close X spin in as they swap */
 @keyframes cora-orb-swap {
   from { transform: rotate(-90deg) scale(0.6); opacity: 0; }
   to { transform: none; opacity: 1; }
@@ -323,7 +323,7 @@ body {
   animation: cora-orb-swap 0.28s cubic-bezier(0.2, 0.8, 0.3, 1.2) backwards;
 }
 
-/* Ask AI launcher: soft pulsing glow behind the logo orb, and a waving hand in its greeting */
+/* CORA AI launcher: soft pulsing glow behind the logo orb, and a waving hand in its greeting */
 @keyframes cora-orb-glow {
   0% { transform: scale(1); opacity: 0.45; }
   100% { transform: scale(1.55); opacity: 0; }

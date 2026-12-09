@@ -36,7 +36,7 @@ function visibleFilters(answer: Answer) {
   return answer.interpretedFilters.filter(f => !f.startsWith('Period:') && !(label && f.startsWith(label)));
 }
 
-const ASSISTANT_NAME = 'Ask AI';
+const ASSISTANT_NAME = 'CORA AI';
 const CHAT_STORAGE_KEY = 'aph_connect_cora_chat_v1';
 
 export function ReportChat({ campaignId, campaignTitle }: { campaignId?: string; campaignTitle?: string }) {
@@ -283,7 +283,7 @@ export function ReportChat({ campaignId, campaignTitle }: { campaignId?: string;
         {!open && (
           <span aria-hidden="true"
             className="pointer-events-none absolute bottom-full right-0 mb-3 origin-bottom-right translate-y-1 scale-95 whitespace-nowrap rounded-2xl border border-[#CDE5DF] bg-white px-4 py-2.5 text-left opacity-0 shadow-xl transition-all duration-200 ease-out group-hover:translate-y-0 group-hover:scale-100 group-hover:opacity-100 group-focus-visible:translate-y-0 group-focus-visible:scale-100 group-focus-visible:opacity-100 motion-reduce:transition-none">
-            <span className="block text-[14px] font-semibold text-[#18251F]">{ASSISTANT_NAME} <span className="cora-wave inline-block">👋</span></span>
+            <span className="block text-[14px] font-semibold text-[#18251F]">Hi, I&apos;m {ASSISTANT_NAME} <span className="cora-wave inline-block">👋</span></span>
             <span className="block text-[12px] text-[#56645C]">Ask me anything about your reports</span>
             <span className="absolute -bottom-[7px] right-[19px] size-3.5 rotate-45 border-b border-r border-[#CDE5DF] bg-white" />
           </span>
