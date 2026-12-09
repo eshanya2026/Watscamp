@@ -1049,7 +1049,13 @@ export function CampaignWorkspacePage() {
   async function handleStartVoiceRecording(target: 'template' | 'recipient' = 'template') {
     if (!draft || aiPending || recipientAiPending || recordingState !== 'idle') return;
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setErrorBanner('Microphone recording is not supported in this browser.');
+      if (typeof window !== 'undefined' && !window.isSecureContext) {
+        setErrorBanner(
+          `Voice mic requires HTTPS or localhost. To enable it on ${window.location.origin} in Chrome, open chrome://flags/#unsafely-treat-insecure-origin-as-secure, add ${window.location.origin}, and relaunch.`
+        );
+      } else {
+        setErrorBanner('Microphone recording is not supported in this browser.');
+      }
       return;
     }
 
