@@ -759,13 +759,9 @@ async function generatePdfBuffer(
       const higherBundle = a.deliveryRate <= b.deliveryRate ? b : a;
       const gap = applyRounding(higherBundle.deliveryRate - lowerBundle.deliveryRate, spec.roundingMode || 'round', spec.roundingDecimals ?? 1) ?? 0;
 
-      doc.fillColor('#334155').font('Helvetica').fontSize(8.5).text(
-        `${lowerBundle.title} had ${lowerBundle.deliveryRate}% delivery vs ${higherBundle.title} at ${higherBundle.deliveryRate}% (gap: ${gap}%). Failures breakdown — Meta Rules: ${lowerBundle.metaRuleFailures}, WATI Rules: ${lowerBundle.watiRuleFailures}, Network/Other: ${lowerBundle.otherFailures}.`,
-        36,
-        y,
-        { width: pageWidth }
-      );
-      y += 28;
+      const gapText = `${lowerBundle.title} had ${lowerBundle.deliveryRate}% delivery vs ${higherBundle.title} at ${higherBundle.deliveryRate}% (gap: ${gap}%). Failures breakdown — Meta Rules: ${lowerBundle.metaRuleFailures}, WATI Rules: ${lowerBundle.watiRuleFailures}, Network/Other: ${lowerBundle.otherFailures}.`;
+      doc.fillColor('#334155').font('Helvetica').fontSize(8.5).text(gapText, 36, y, { width: pageWidth });
+      y += doc.heightOfString(gapText, { width: pageWidth }) + 10;
 
       const mergedRules = new Map<string, { originLabel: string; ruleCode: string; ruleName: string; aCount: number; bCount: number; explanation: string }>();
       for (const r of a.ruleBreakdown) {
@@ -783,16 +779,17 @@ async function generatePdfBuffer(
         doc.fillColor('#0F766E').font('Helvetica-Bold').fontSize(9).text('No Meta or WATI rule failures occurred in either campaign.', 36, y);
       } else {
         for (const r of mergedRules.values()) {
-          if (y > 730) { doc.addPage(); y = 40; }
-          doc.roundedRect(36, y, pageWidth, 42, 4).fillAndStroke('#FEF2F2', '#FECACA');
-          doc.fillColor(r.originLabel === 'Meta Rule' ? '#991B1B' : '#9A3412').font('Helvetica-Bold').fontSize(8.5).text(
-            `[${r.originLabel.toUpperCase()}] ${r.ruleName}  —  ${a.title.slice(0, 18)}: ${r.aCount} | ${b.title.slice(0, 18)}: ${r.bCount}`,
-            44,
-            y + 6,
-            { width: pageWidth - 16 }
-          );
-          doc.fillColor('#475569').font('Helvetica').fontSize(7.8).text(r.explanation, 44, y + 20, { width: pageWidth - 16 });
-          y += 48;
+          const titleLine = `[${r.originLabel.toUpperCase()}] ${r.ruleName} — ${a.title.slice(0, 18)}: ${r.aCount} | ${b.title.slice(0, 18)}: ${r.bCount}`;
+          doc.font('Helvetica-Bold').fontSize(8.5);
+          const th = doc.heightOfString(titleLine, { width: pageWidth - 16 });
+          doc.font('Helvetica').fontSize(7.8);
+          const eh = doc.heightOfString(r.explanation, { width: pageWidth - 16 });
+          const cardH = th + eh + 16;
+          if (y + cardH > 770) { doc.addPage(); y = 40; }
+          doc.roundedRect(36, y, pageWidth, cardH, 4).fillAndStroke('#FEF2F2', '#FECACA');
+          doc.fillColor(r.originLabel === 'Meta Rule' ? '#991B1B' : '#9A3412').font('Helvetica-Bold').fontSize(8.5).text(titleLine, 44, y + 6, { width: pageWidth - 16 });
+          doc.fillColor('#475569').font('Helvetica').fontSize(7.8).text(r.explanation, 44, y + 10 + th, { width: pageWidth - 16 });
+          y += cardH + 6;
         }
       }
     } else {
@@ -845,20 +842,21 @@ async function generatePdfBuffer(
         doc.fillColor('#7F1D1D').font('Helvetica-Bold').fontSize(10.5).text('Failure Root-Cause Analysis (Meta Rules vs WATI Rules)', 36, y);
         y += 16;
         for (const r of bundle.ruleBreakdown.slice(0, 6)) {
-          if (y > 735) { doc.addPage(); y = 40; }
-          doc.roundedRect(36, y, pageWidth, 38, 4).fillAndStroke('#FEF2F2', '#FECACA');
-          doc.fillColor('#991B1B').font('Helvetica-Bold').fontSize(8.2).text(
-            `[${r.originLabel}] ${r.ruleName} — ${r.count} failed (${r.sharePct}%)`,
-            44,
-            y + 5,
-            { width: pageWidth - 16 }
-          );
-          doc.fillColor('#475569').font('Helvetica').fontSize(7.5).text(r.explanation, 44, y + 18, { width: pageWidth - 16 });
-          y += 44;
+          const titleLine = `[${r.originLabel}] ${r.ruleName} — ${r.count} failed (${r.sharePct}%)`;
+          doc.font('Helvetica-Bold').fontSize(8.2);
+          const th = doc.heightOfString(titleLine, { width: pageWidth - 16 });
+          doc.font('Helvetica').fontSize(7.5);
+          const eh = doc.heightOfString(r.explanation, { width: pageWidth - 16 });
+          const cardH = th + eh + 14;
+          if (y + cardH > 770) { doc.addPage(); y = 40; }
+          doc.roundedRect(36, y, pageWidth, cardH, 4).fillAndStroke('#FEF2F2', '#FECACA');
+          doc.fillColor('#991B1B').font('Helvetica-Bold').fontSize(8.2).text(titleLine, 44, y + 5, { width: pageWidth - 16 });
+          doc.fillColor('#475569').font('Helvetica').fontSize(7.5).text(r.explanation, 44, y + 9 + th, { width: pageWidth - 16 });
+          y += cardH + 6;
         }
       }
 
-      // Recipient Detail Table (top 80 rows cleanly formatted)
+      // Recipient Detail Table (top 80 rows cleanly formatted with dynamic row heights & repeating headers)
       if (bundle.rows.length > 0) {
         if (y > 650) { doc.addPage(); y = 40; }
         doc.fillColor('#074742').font('Helvetica-Bold').fontSize(10.5).text(
@@ -869,20 +867,48 @@ async function generatePdfBuffer(
         y += 16;
         const visibleCols = columns.slice(0, 7);
         const colW = pageWidth / visibleCols.length;
-        doc.roundedRect(36, y, pageWidth, 20, 3).fill('#074742');
-        visibleCols.forEach((col, i) => {
-          doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.2).text(col.label.slice(0, 18), 40 + i * colW, y + 6, { width: colW - 6 });
-        });
-        y += 22;
-        for (const row of bundle.rows.slice(0, 80)) {
-          if (y > 760) { doc.addPage(); y = 40; }
+        const drawRecHeader = () => {
+          doc.roundedRect(36, y, pageWidth, 22, 3).fill('#074742');
           visibleCols.forEach((col, i) => {
-            doc.fillColor('#1E293B').font('Helvetica').fontSize(7).text(String(row[col.label] ?? '-').slice(0, 22), 40 + i * colW, y + 3, { width: colW - 6 });
+            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.2).text(col.label, 40 + i * colW, y + 6, { width: colW - 8 });
           });
-          doc.moveTo(36, y + 15).lineTo(36 + pageWidth, y + 15).strokeColor('#E2E8F0').lineWidth(0.4).stroke();
-          y += 16;
-        }
+          y += 22;
+        };
+        drawRecHeader();
+        bundle.rows.slice(0, 80).forEach((row, rIdx) => {
+          doc.font('Helvetica').fontSize(7);
+          let maxH = 11;
+          visibleCols.forEach((col) => {
+            const val = String(row[col.label] ?? '-');
+            const h = doc.heightOfString(val, { width: colW - 8 });
+            if (h > maxH) maxH = h;
+          });
+          const rowH = maxH + 8;
+          if (y + rowH > 775) {
+            doc.addPage();
+            y = 40;
+            drawRecHeader();
+          }
+          doc.rect(36, y, pageWidth, rowH).fillAndStroke(rIdx % 2 === 1 ? '#F7FAF9' : '#FFFFFF', '#E2E8F0');
+          visibleCols.forEach((col, i) => {
+            doc.fillColor('#1E293B').font('Helvetica').fontSize(7).text(String(row[col.label] ?? '-'), 40 + i * colW, y + 4, { width: colW - 8 });
+          });
+          y += rowH;
+        });
       }
+    }
+
+    const pageRange = doc.bufferedPageRange();
+    for (let i = 0; i < pageRange.count; i += 1) {
+      doc.switchToPage(i);
+      doc
+        .fillColor('#94A3B8')
+        .font('Helvetica')
+        .fontSize(7.5)
+        .text(`APH Connect · Page ${i + 1} of ${pageRange.count}`, 36, doc.page.height - 26, {
+          width: pageWidth,
+          align: 'right',
+        });
     }
 
     doc.end();

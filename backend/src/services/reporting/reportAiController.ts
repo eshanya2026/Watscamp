@@ -248,7 +248,7 @@ function deterministicFallbackPlan(question: string, history: ReportChatTurn[] =
   if (isDeptMore) return { intent: 'department_campaigns', format };
 
   const isStatus =
-    /\b(what\s+is\s+the\s+status|campaign\s+status|status\s+of|send.*status|sent.*status|is\s+it\s+(?:sent|delivered|completed)|last\s+campaign\s+status)\b/i.test(q);
+    /\b(what\s+is\s+the\s+status|campai?o?gn\s+status(?:\s+report)?|status\s+of|send.*status|sent.*status|is\s+it\s+(?:sent|delivered|completed)|last\s+campaign\s+status)\b/i.test(q);
   if (isStatus) return { intent: 'campaign_status', format };
 
   const isActivity =
@@ -313,9 +313,16 @@ export async function handleSpecialReportRequest(params: {
     .lean();
   const uniqueCampaignTitles = Array.from(new Set(recentCampaigns.map((c) => c.title))).slice(0, 15);
 
-  let plan: z.infer<typeof PlannerSchema> | null = null;
+  const needsComplexNlp =
+    /\b(rename|change\s+the?\s*column|column\s+name|tat|round|ceil|floor|decimal|seconds?|minutes?|hours?|same\s+date|just\s+download)\b/i.test(
+      question
+    );
 
-  if (ENV.GEMINI_API_KEY) {
+  let plan: z.infer<typeof PlannerSchema> | null = !needsComplexNlp
+    ? deterministicFallbackPlan(question, history)
+    : null;
+
+  if (!plan && ENV.GEMINI_API_KEY) {
     try {
       const ai = new GoogleGenAI({ apiKey: ENV.GEMINI_API_KEY });
       const systemPrompt = `You are CORA AI, the intelligent assistant for APH Connect (Adhiparasakthi Hospitals / MAPIMS WhatsApp Utility Broadcast Platform).
@@ -365,6 +372,8 @@ Return ONLY valid JSON matching the schema.`;
           systemInstruction: systemPrompt,
           responseMimeType: 'application/json',
           temperature: 0.1,
+          thinkingConfig: { thinkingBudget: 0 },
+          abortSignal: AbortSignal.timeout(6000),
         },
       });
       const text = resp.text?.trim() || '';

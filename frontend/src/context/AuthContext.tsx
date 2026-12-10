@@ -77,6 +77,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   function logout() {
+    apiFetch('/auth/logout', { method: 'POST' }).catch(() => {});
     setStoredToken(null);
     setUser(null);
   }

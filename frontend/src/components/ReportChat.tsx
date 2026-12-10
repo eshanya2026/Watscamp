@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, Download, Loader2, SquarePen, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, Download, Loader2, SquarePen, X } from 'lucide-react';
 import { apiFetch, getStoredToken } from '../api/client';
 import { useActivity } from '../context/ActivityContext';
 import { RobotLogo } from './RobotLogo';
@@ -38,6 +38,7 @@ export function ReportChat({ campaignId, campaignTitle }: { campaignId?: string;
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState('');
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [openDownloadIdx, setOpenDownloadIdx] = useState<number | null>(null);
   const [turns, setTurns] = useState<Turn[]>(() => {
     try {
       const raw = sessionStorage.getItem(CHAT_STORAGE_KEY);
@@ -179,8 +180,12 @@ export function ReportChat({ campaignId, campaignTitle }: { campaignId?: string;
               <h2 className="font-semibold">{ASSISTANT_NAME}</h2>
               <p className="truncate text-xs text-[#C9E6DE]" title={scope}>{scope}</p>
             </div>
-            <button type="button" aria-label="New chat" title="New chat" disabled={loading} onClick={newChat}
-              className="grid size-11 place-items-center rounded-full hover:bg-white/10 disabled:opacity-40"><SquarePen size={19} /></button>
+            <div className="flex items-center gap-0.5">
+              <button type="button" aria-label="New chat" title="New chat" disabled={loading} onClick={newChat}
+                className="grid size-10 place-items-center rounded-full hover:bg-white/10 disabled:opacity-40"><SquarePen size={18} /></button>
+              <button type="button" aria-label={`Close ${ASSISTANT_NAME}`} title="Close" onClick={close}
+                className="grid size-10 place-items-center rounded-full hover:bg-white/10"><X size={19} /></button>
+            </div>
           </header>
           <div ref={transcript} role="log" aria-label="Report conversation" aria-live="polite"
             className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain bg-[#F6FAF8] px-4 py-4 text-sm leading-relaxed">
@@ -200,44 +205,56 @@ export function ReportChat({ campaignId, campaignTitle }: { campaignId?: string;
                   {turn.answer ? <>
                     <p className="whitespace-pre-line">{turn.answer.answer.replace(/\*\*/g, '')}</p>
                     {turn.answer.downloadAction && (
-                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                        {(
-                          [
-                            { fmt: 'pdf', label: 'PDF' },
-                            { fmt: 'docx', label: 'Word' },
-                            { fmt: 'excel', label: 'Excel' },
-                            { fmt: 'csv', label: 'CSV' },
-                          ] as const
-                        ).map(({ fmt, label }) => {
-                          const isPrimary = turn.answer!.downloadAction!.format === fmt;
-                          const btnKey = `${index}-${fmt}`;
-                          const busy = downloadingKey === btnKey;
-                          return (
-                            <button
-                              key={fmt}
-                              type="button"
-                              disabled={Boolean(downloadingKey)}
-                              onClick={() =>
-                                void downloadCustomReport(
-                                  {
-                                    ...turn.answer!.downloadAction!,
-                                    format: fmt,
-                                    spec: { ...turn.answer!.downloadAction!.spec, format: fmt },
-                                  },
-                                  btnKey
-                                )
-                              }
-                              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition disabled:opacity-60 ${
-                                isPrimary
-                                  ? 'bg-[#074742] text-white shadow-sm hover:bg-[#095950]'
-                                  : 'border border-[#B9D0CA] bg-[#F4F9F7] text-[#074742] hover:bg-[#E2F0ED]'
-                              }`}
-                            >
-                              {busy ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
-                              {busy ? 'Generating…' : label}
-                            </button>
-                          );
-                        })}
+                      <div className="relative mt-2.5 inline-block">
+                        <button
+                          type="button"
+                          disabled={Boolean(downloadingKey)}
+                          onClick={() => setOpenDownloadIdx(prev => (prev === index ? null : index))}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#B9D0CA] bg-[#F4F9F7] px-2.5 py-1.5 text-xs font-semibold text-[#074742] transition hover:bg-[#E2F0ED] disabled:opacity-60"
+                        >
+                          {downloadingKey?.startsWith(`${index}-`) ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <Download size={12} />
+                          )}
+                          {downloadingKey?.startsWith(`${index}-`) ? 'Generating…' : 'Download'}
+                          <ChevronDown size={12} />
+                        </button>
+                        {openDownloadIdx === index && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 rounded-xl border border-[#DCE7E2] bg-[#F8FBFA] p-1.5 shadow-sm">
+                            {(
+                              [
+                                { fmt: 'pdf', label: 'PDF' },
+                                { fmt: 'docx', label: 'Word' },
+                                { fmt: 'excel', label: 'Excel' },
+                                { fmt: 'csv', label: 'CSV' },
+                              ] as const
+                            ).map(({ fmt, label }) => {
+                              const btnKey = `${index}-${fmt}`;
+                              return (
+                                <button
+                                  key={fmt}
+                                  type="button"
+                                  disabled={Boolean(downloadingKey)}
+                                  onClick={() => {
+                                    setOpenDownloadIdx(null);
+                                    void downloadCustomReport(
+                                      {
+                                        ...turn.answer!.downloadAction!,
+                                        format: fmt,
+                                        spec: { ...turn.answer!.downloadAction!.spec, format: fmt },
+                                      },
+                                      btnKey
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md bg-white px-2.5 py-1 text-xs font-medium text-[#074742] border border-[#CDE0DA] hover:bg-[#074742] hover:text-white transition"
+                                >
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </> : turn.error ? <p role="alert" className="text-[#993632]">{turn.error}</p> : 'Checking reports…'}
@@ -258,10 +275,10 @@ export function ReportChat({ campaignId, campaignTitle }: { campaignId?: string;
       <button ref={launcher} type="button" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? 'report-chat' : undefined}
         aria-label={open ? `Close ${ASSISTANT_NAME}` : `Open ${ASSISTANT_NAME}`}
         onClick={() => (open ? close() : setOpen(true))}
-        className="group relative grid size-13 place-items-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0E8C8A]">
+        className="group relative grid size-13 place-items-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#074742]">
         {!open && <>
-          <span aria-hidden="true" className="cora-orb-glow absolute inset-0 rounded-full bg-[#14B8A6]" />
-          <span aria-hidden="true" className="cora-orb-glow cora-orb-glow-late absolute inset-0 rounded-full bg-[#14B8A6]" />
+          <span aria-hidden="true" className="cora-orb-glow absolute inset-0 rounded-full bg-[#074742]" />
+          <span aria-hidden="true" className="cora-orb-glow cora-orb-glow-late absolute inset-0 rounded-full bg-[#074742]" />
         </>}
         {open ? (
           <span aria-hidden="true" key="close"
@@ -269,7 +286,7 @@ export function ReportChat({ campaignId, campaignTitle }: { campaignId?: string;
             <X size={22} strokeWidth={2.5} />
           </span>
         ) : (
-          <RobotLogo key="robot" className="cora-orb-swap relative size-13 rounded-full shadow-[0_8px_24px_-6px_rgba(13,148,136,0.65)] ring-2 ring-white" />
+          <RobotLogo key="robot" className="cora-orb-swap relative size-13 rounded-full shadow-[0_8px_24px_-6px_rgba(7,71,66,0.65)] ring-2 ring-white" />
         )}
         {!open && (
           <span aria-hidden="true"

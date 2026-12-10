@@ -11,6 +11,7 @@ import { EmployeeDirectoryPage } from './pages/EmployeeDirectoryPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { LiveMonitorPage } from './pages/LiveMonitorPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { AuditLogPage } from './pages/AuditLogPage';
 
 class AppErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -84,6 +85,7 @@ export function App() {
             <Route path="live" element={<LiveMonitorPage />} />
             <Route path="employees" element={<EmployeeDirectoryPage />} />
             <Route path="reports" element={<ReportsPage />} />
+            <Route path="auditlog" element={<AuditLogPage />} />
             <Route path="settings" element={<SettingsPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/dashboard" replace />} />

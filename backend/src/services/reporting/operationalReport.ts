@@ -55,8 +55,15 @@ export async function operationalReport(question: string, spec: ReportQuerySpec,
     if (!campaign && (search || /(?:for|of|in)\s+(?:the\s+)?(?!all\b|any\b|every\b|campaigns?\b|this month|last month)[\w -]+?\s+campaign\b|(?:for|in) campaign\s+(?!this|last|yesterday|today)\w/i.test(question) || /\b(this|that|particular|specific|named|called) campaign\b|campaign (?:named|called|id)\b/i.test(question))) {
       return result('Select the campaign in the report filter or give its exact title or ID.', [], true);
     }
-  } else if (search && !campaign.title.toLowerCase().includes(search.toLowerCase()) && campaign.campaignId !== search) {
-    return result('The question names a different campaign from the selected filter. Select the intended campaign and ask again.', [], true);
+  } else if (search) {
+    const cleanSearch = search.toLowerCase().replace(/\bcampaigns?\b/g, '').trim();
+    if (
+      cleanSearch &&
+      !campaign.title.toLowerCase().includes(cleanSearch) &&
+      campaign.campaignId.toLowerCase() !== cleanSearch
+    ) {
+      return result('The question names a different campaign from the selected filter. Select the intended campaign and ask again.', [], true);
+    }
   }
   const scope = campaign ? { campaignId: campaign.campaignId } : {};
   if (campaign) filters.push(`Campaign: ${campaign.title}`);

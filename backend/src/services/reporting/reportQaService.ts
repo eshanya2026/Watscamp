@@ -60,6 +60,42 @@ async function inferCampaignFromHistory(
   return undefined;
 }
 
+async function findExplicitCampaignInText(
+  text: string
+): Promise<{ campaignId: string; title: string } | undefined> {
+  const clean = text.toLowerCase().trim();
+  if (!clean) return undefined;
+  const campaigns = await CampaignModel.find({ deletedAt: null })
+    .sort({ createdAt: -1 })
+    .select('campaignId title')
+    .lean();
+  if (!campaigns.length) return undefined;
+
+  const byId = campaigns.find((c) => clean.includes(c.campaignId.toLowerCase()));
+  if (byId) return { campaignId: byId.campaignId, title: byId.title };
+
+  const byTitle = campaigns
+    .filter((c) => c.title.trim().length >= 4)
+    .sort((a, b) => b.title.length - a.title.length)
+    .find((c) => clean.includes(c.title.toLowerCase()));
+  if (byTitle) return { campaignId: byTitle.campaignId, title: byTitle.title };
+
+  // Also check if user typed "<word> campaign" (e.g. "quality campaign")
+  const tokens = clean
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(
+      (t) =>
+        t.length >= 4 &&
+        !['about', 'what', 'which', 'this', 'that', 'campaign', 'campaigns', 'report', 'status', 'from', 'with', 'replied', 'read'].includes(t)
+    );
+  if (tokens.length > 0 && /\bcampaigns?\b/i.test(clean)) {
+    const matched = campaigns.find((c) => tokens.some((t) => c.title.toLowerCase().includes(t)));
+    if (matched) return { campaignId: matched.campaignId, title: matched.title };
+  }
+  return undefined;
+}
+
 export async function answerReportQuestion(
   question: string,
   campaign?: { campaignId: string; title: string },
@@ -83,7 +119,8 @@ export async function answerReportQuestion(
     asked = `${lastTurn.question} (for campaign ${asked})`;
   }
 
-  const effectiveCampaign = campaign || (await inferCampaignFromHistory(history));
+  const explicitInQuestion = await findExplicitCampaignInText(asked);
+  const effectiveCampaign = explicitInQuestion || campaign || (await inferCampaignFromHistory(history));
 
   const special = await handleSpecialReportRequest({
     question: asked,
@@ -132,7 +169,12 @@ async function humanizeOperationalResponse(
   const rows = (response.tablePreview || []).slice(0, 6);
   const tamil = /[\u0B80-\u0BFF]/.test(question);
 
-  if (ENV.GEMINI_API_KEY) {
+  // Fast path: if operationalReport already produced a full sentence (>= 50 chars) and user didn't speak Tamil, return immediately!
+  if (!tamil && response.answer.length >= 50) {
+    return response;
+  }
+
+  if (ENV.GEMINI_API_KEY && tamil) {
     try {
       const ai = new GoogleGenAI({ apiKey: ENV.GEMINI_API_KEY });
       const res = await ai.models.generateContent({
@@ -141,14 +183,14 @@ async function humanizeOperationalResponse(
           userQuestion: question,
           rawSummary: response.answer,
           period: response.interpretedPeriod,
-          filters: response.interpretedFilters,
           sampleRows: rows,
         }),
         config: {
-          systemInstruction: `You are CORA AI for APH Connect. Rewrite the raw database summary into a clear, natural, conversational answer in 1 to 3 proper sentences using ONLY the exact numbers, names, dates, and rows provided. Do NOT use markdown asterisks (**), pipes (|), or bullet symbols. ${
-            tamil ? 'Reply in Tamil script mixed with English technical words (no Tanglish).' : 'Reply in clear English.'
-          }`,
+          systemInstruction:
+            'You are CORA AI for APH Connect. Reply in Tamil script mixed with English technical words (no Tanglish) in 1 to 3 clean sentences using ONLY the provided numbers and names. No markdown asterisks.',
           temperature: 0.2,
+          thinkingConfig: { thinkingBudget: 0 },
+          abortSignal: AbortSignal.timeout(5000),
         },
       });
       const text = res.text?.replace(/\*\*/g, '').trim();

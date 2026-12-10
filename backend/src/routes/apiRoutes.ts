@@ -18,6 +18,7 @@ import { ProviderTemplateModel } from '../models/ProviderTemplate.js';
 import { InboundReplyModel } from '../models/InboundReply.js';
 import { AuditLogModel } from '../models/AuditLog.js';
 import { UserActivityModel } from '../models/UserActivity.js';
+import { recordAuditLog } from '../services/auditService.js';
 import { parseSelectionExpression } from '../utils/selectionParser.js';
 import { buildEmployeeFilterQuery, resolveAndValidateAudience } from '../services/audienceService.js';
 import {
@@ -239,6 +240,16 @@ router.post('/auth/login', async (req: Request, res: Response) => {
   };
   const token = signAuthToken(authUser);
 
+  recordAuditLog({
+    user: authUser,
+    category: 'auth',
+    action: 'USER_LOGIN',
+    resourceType: 'Session',
+    resourceId: authUser.userId,
+    details: `${authUser.name} (${authUser.role}) logged in (${authUser.email}).`,
+    ipAddress: req.ip,
+  });
+
   res.json({
     success: true,
     token,
@@ -248,6 +259,212 @@ router.post('/auth/login', async (req: Request, res: Response) => {
       watiMode: ENV.WATI_MODE,
       aiProvider: ENV.AI_PROVIDER,
       timezone: ENV.APP_TIMEZONE,
+    },
+  });
+});
+
+router.post('/auth/logout', authenticate, (req: AuthRequest, res: Response) => {
+  if (req.user) {
+    recordAuditLog({
+      user: req.user,
+      category: 'auth',
+      action: 'USER_LOGOUT',
+      resourceType: 'Session',
+      resourceId: req.user.userId,
+      details: `${req.user.name} (${req.user.role}) logged out.`,
+      ipAddress: req.ip,
+    });
+  }
+  res.json({ success: true });
+});
+
+router.post('/auth/change-password', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, message: 'Authentication required.' });
+    return;
+  }
+  const { currentPassword, newPassword } = req.body as { currentPassword?: string; newPassword?: string };
+  if (!currentPassword || !newPassword || newPassword.length < 6) {
+    res.status(400).json({ success: false, message: 'Current password and a new password (min 6 characters) are required.' });
+    return;
+  }
+  const user = await UserModel.findOne({ userId: req.user.userId });
+  if (!user) {
+    res.status(404).json({ success: false, message: 'User account not found.' });
+    return;
+  }
+  const valid = await bcrypt.compare(currentPassword, user.passwordHash);
+  if (!valid) {
+    res.status(400).json({ success: false, message: 'Current password is incorrect.' });
+    return;
+  }
+  user.passwordHash = await bcrypt.hash(newPassword, 10);
+  await user.save();
+
+  recordAuditLog({
+    user: req.user,
+    category: 'auth',
+    action: 'PASSWORD_CHANGED',
+    resourceType: 'User',
+    resourceId: user.userId,
+    details: `${user.name} (${user.role}) changed their own password.`,
+    ipAddress: req.ip,
+  });
+
+  res.json({ success: true, message: 'Password updated successfully.' });
+});
+
+// Super Admin User & Role Management
+const USER_ROLES = ['Super Admin', 'HR', 'MS', 'MD'] as const;
+
+router.get('/users', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user || req.user.role !== 'Super Admin') {
+    res.status(403).json({ success: false, message: 'Only Super Admin can manage users.' });
+    return;
+  }
+  const users = await UserModel.find({})
+    .select('userId name email role active lastLogin createdAt')
+    .sort({ createdAt: 1 })
+    .lean();
+  res.json({
+    success: true,
+    users: users.map((u) => ({
+      ...u,
+      lastLoginIst: u.lastLogin ? formatIstDisplay(u.lastLogin) : 'Never',
+    })),
+  });
+});
+
+router.post('/users', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user || req.user.role !== 'Super Admin') {
+    res.status(403).json({ success: false, message: 'Only Super Admin can create users.' });
+    return;
+  }
+  const { name, email, password, role } = req.body as {
+    name?: string;
+    email?: string;
+    password?: string;
+    role?: string;
+  };
+  const cleanName = String(name || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanName || !cleanEmail || !password || password.length < 6) {
+    res.status(400).json({ success: false, message: 'Name, email, and password (min 6 chars) are required.' });
+    return;
+  }
+  if (!USER_ROLES.includes(role as (typeof USER_ROLES)[number])) {
+    res.status(400).json({ success: false, message: `Role must be one of: ${USER_ROLES.join(', ')}.` });
+    return;
+  }
+  const exists = await UserModel.exists({ email: cleanEmail });
+  if (exists) {
+    res.status(409).json({ success: false, message: 'A user with this email already exists.' });
+    return;
+  }
+
+  const userId = `usr_${crypto.randomUUID().slice(0, 8)}`;
+  const passwordHash = await bcrypt.hash(password, 10);
+  const created = await UserModel.create({
+    userId,
+    name: cleanName,
+    email: cleanEmail,
+    passwordHash,
+    role,
+    active: true,
+  });
+
+  recordAuditLog({
+    user: req.user,
+    category: 'system',
+    action: 'USER_CREATED',
+    resourceType: 'User',
+    resourceId: userId,
+    details: `Created user "${cleanName}" (${cleanEmail}) with role ${role}.`,
+    ipAddress: req.ip,
+  });
+
+  res.status(201).json({
+    success: true,
+    user: {
+      userId: created.userId,
+      name: created.name,
+      email: created.email,
+      role: created.role,
+      active: created.active,
+      lastLoginIst: 'Never',
+    },
+  });
+});
+
+router.patch('/users/:userId', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user || req.user.role !== 'Super Admin') {
+    res.status(403).json({ success: false, message: 'Only Super Admin can update users.' });
+    return;
+  }
+  const targetId = String(req.params.userId);
+  const target = await UserModel.findOne({ userId: targetId });
+  if (!target) {
+    res.status(404).json({ success: false, message: 'User not found.' });
+    return;
+  }
+
+  const { name, role, active, newPassword } = req.body as {
+    name?: string;
+    role?: string;
+    active?: boolean;
+    newPassword?: string;
+  };
+
+  if (target.userId === req.user.userId && active === false) {
+    res.status(400).json({ success: false, message: 'You cannot deactivate your own Super Admin account.' });
+    return;
+  }
+
+  const changes: string[] = [];
+  if (typeof name === 'string' && name.trim() && name.trim() !== target.name) {
+    target.name = name.trim();
+    changes.push(`name="${target.name}"`);
+  }
+  if (typeof role === 'string' && USER_ROLES.includes(role as (typeof USER_ROLES)[number]) && role !== target.role) {
+    target.role = role as (typeof USER_ROLES)[number];
+    changes.push(`role=${target.role}`);
+  }
+  if (typeof active === 'boolean' && active !== target.active) {
+    target.active = active;
+    changes.push(`active=${active}`);
+  }
+  if (typeof newPassword === 'string' && newPassword.trim()) {
+    if (newPassword.trim().length < 6) {
+      res.status(400).json({ success: false, message: 'New password must be at least 6 characters.' });
+      return;
+    }
+    target.passwordHash = await bcrypt.hash(newPassword.trim(), 10);
+    changes.push('password_reset');
+  }
+
+  await target.save();
+
+  if (changes.length > 0) {
+    recordAuditLog({
+      user: req.user,
+      category: 'system',
+      action: changes.includes('password_reset') ? 'USER_PASSWORD_RESET' : 'USER_UPDATED',
+      resourceType: 'User',
+      resourceId: target.userId,
+      details: `Updated user "${target.name}" (${target.email}): ${changes.join(', ')}.`,
+      ipAddress: req.ip,
+    });
+  }
+
+  res.json({
+    success: true,
+    user: {
+      userId: target.userId,
+      name: target.name,
+      email: target.email,
+      role: target.role,
+      active: target.active,
+      lastLoginIst: target.lastLogin ? formatIstDisplay(target.lastLogin) : 'Never',
     },
   });
 });
@@ -1369,6 +1586,25 @@ router.patch('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Res
   };
   await draft.save();
 
+  const changedParts: string[] = [];
+  if (typeof body.title === 'string') changedParts.push(`title="${draft.title}"`);
+  if (typeof body.heading === 'string') changedParts.push('heading');
+  if (typeof body.body === 'string') changedParts.push('body');
+  if (typeof body.footer === 'string') changedParts.push('footer');
+  if (typeof body.step === 'string') changedParts.push(`step=${draft.step}`);
+  if (Array.isArray(body.selectedEmployeeIds)) changedParts.push(`recipients=${draft.selectedEmployeeIds.length}`);
+  if (fixedTemplateApplied) changedParts.push(`fixedTemplate=${draft.fixedTemplateName}`);
+  recordAuditLog({
+    user: req.user,
+    category: 'campaign',
+    action: 'CAMPAIGN_DRAFT_UPDATED',
+    resourceType: 'CampaignDraft',
+    resourceId: draft.draftId,
+    details: `Updated campaign "${draft.title}": ${changedParts.length ? changedParts.join(', ') : 'saved draft state'}.`,
+    metadata: { campaignId: draft.campaignId, changedParts },
+    ipAddress: req.ip,
+  });
+
   res.json({ success: true, draft });
 });
 
@@ -1872,6 +2108,17 @@ router.post('/drafts/:draftId/chat', authenticate, async (req: AuthRequest, res:
     res.status(400).json({ success: false, message: 'Message cannot be empty.' });
     return;
   }
+
+  recordAuditLog({
+    user: req.user,
+    category: 'chatbot',
+    action: 'CAMPAIGN_AI_CHAT',
+    resourceType: 'CampaignDraft',
+    resourceId: draft.draftId,
+    details: `Asked Campaign Assistant on "${draft.title}": "${cleanMsg.slice(0, 260)}"`,
+    metadata: { campaignId: draft.campaignId, question: cleanMsg },
+    ipAddress: req.ip,
+  });
 
   const result = await processDraftChatTurn({
     draft,
@@ -2469,6 +2716,17 @@ router.post('/drafts/:draftId/recipient-chat', authenticate, async (req: AuthReq
     return;
   }
 
+  recordAuditLog({
+    user: req.user,
+    category: 'chatbot',
+    action: 'RECIPIENT_AI_CHAT',
+    resourceType: 'CampaignDraft',
+    resourceId: draft.draftId,
+    details: `Asked Recipient Assistant on "${draft.title}": "${cleanMsg.slice(0, 260)}"`,
+    metadata: { campaignId: draft.campaignId, question: cleanMsg },
+    ipAddress: req.ip,
+  });
+
   const detected = detectSpokenLanguage(cleanMsg);
   const priorRecipientUserMsgs = (draft.recipientChatMessages || []).filter((m) => m.role === 'user');
   const replyLang: 'en' | 'ta' = resolveStickyConversationLanguage({
@@ -3000,6 +3258,17 @@ router.post('/drafts/:draftId/versions/:versionNumber/restore', authenticate, as
   );
   await draft.save();
 
+  recordAuditLog({
+    user: req.user,
+    category: 'campaign',
+    action: 'CAMPAIGN_VERSION_RESTORED',
+    resourceType: 'CampaignDraft',
+    resourceId: draft.draftId,
+    details: `Restored version v${req.params.versionNumber} on campaign "${draft.title}".`,
+    metadata: { campaignId: draft.campaignId, versionNumber: req.params.versionNumber },
+    ipAddress: req.ip,
+  });
+
   res.json({ success: true, draft });
 });
 
@@ -3306,10 +3575,13 @@ router.post('/runs', authenticate, async (req: AuthRequest, res: Response) => {
     actorId: req.user!.userId,
     actorName: req.user!.name,
     actorRole: req.user!.role,
+    category: 'campaign',
     action: 'CAMPAIGN_RUN_CONFIRMED',
     resourceType: 'CampaignRun',
     resourceId: runId,
-    details: `Confirmed run (${input.sendMode}) for ${recipientDocs.length} unique recipients across ${audience.departmentSnapshot.length} department(s).`,
+    details: `Confirmed run (${input.sendMode}) for "${draft.title}" — ${recipientDocs.length} unique recipients across ${audience.departmentSnapshot.length} department(s).`,
+    metadata: { campaignId: draft.campaignId, sendMode: input.sendMode, recipientCount: recipientDocs.length },
+    ipAddress: req.ip,
   });
 
   // Wake Rust dispatcher asynchronously
@@ -3599,6 +3871,57 @@ router.post('/activity/track', authenticate, async (req: AuthRequest, res: Respo
           : undefined,
       metadata: metadata && typeof metadata === 'object' ? metadata : undefined,
     });
+    const actType = String(actionType || 'action').slice(0, 60);
+    if (actType === 'screen_time') {
+      const addSec =
+        typeof durationSeconds === 'number' && Number.isFinite(durationSeconds) && durationSeconds > 0
+          ? Math.round(durationSeconds)
+          : 0;
+      if (addSec > 0) {
+        const cleanPage = String(page || '/').slice(0, 120);
+        const latestVisit = await AuditLogModel.findOne({
+          actorId: req.user.userId,
+          action: 'SCREEN_VISITED',
+          resourceId: cleanPage,
+        }).sort({ createdAt: -1 });
+        if (latestVisit) {
+          const prevSec = Number((latestVisit.metadata as { durationSeconds?: number } | undefined)?.durationSeconds || 0);
+          const totalSec = prevSec + addSec;
+          const mins = Math.floor(totalSec / 60);
+          const rem = totalSec % 60;
+          const fmt = mins > 0 ? (rem > 0 ? `${mins}m ${rem}s` : `${mins}m`) : `${totalSec}s`;
+          const baseTitle = latestVisit.details.split(' — ')[0].replace(/\s*\(\/[^)]*\)$/, '');
+          latestVisit.details = `${baseTitle} — ${fmt} spent`;
+          latestVisit.metadata = { ...(latestVisit.metadata || {}), durationSeconds: totalSec };
+          await latestVisit.save().catch(() => {});
+        }
+      }
+    } else {
+      const auditCat =
+        actType === 'download_report'
+          ? 'report'
+          : actType.startsWith('chat')
+          ? 'chatbot'
+          : 'screen';
+      const auditAction =
+        actType === 'visit_page'
+          ? 'SCREEN_VISITED'
+          : actType === 'filter_reports'
+          ? 'REPORT_FILTERED'
+          : actType === 'download_report'
+          ? 'REPORT_DOWNLOADED'
+          : `UI_${actType.toUpperCase()}`;
+      recordAuditLog({
+        user: req.user,
+        category: auditCat,
+        action: auditAction,
+        resourceType: 'Screen',
+        resourceId: String(page || '/').slice(0, 120),
+        details: cleanSummary,
+        metadata: metadata && typeof metadata === 'object' ? metadata : undefined,
+        ipAddress: req.ip,
+      });
+    }
     res.json({ success: true, activityId: doc._id });
   } catch (err) {
     res.status(500).json({
@@ -3736,6 +4059,23 @@ router.post('/reports/ask', authenticate, async (req: AuthRequest, res: Response
       chatHistory,
       mergedContext
     );
+    recordAuditLog({
+      user: req.user,
+      category: 'chatbot',
+      action: 'CORA_CHATBOT_QUESTION',
+      resourceType: 'CORA_AI',
+      resourceId: mergedContext.currentPage || '/reports',
+      details: `Asked CORA AI on ${mergedContext.pageTitle || mergedContext.currentPage}: "${String(question).trim().slice(0, 300)}"`,
+      metadata: {
+        question: String(question).trim(),
+        answerPreview: String(answer.answer || '').slice(0, 240),
+        campaignId: selectedCampaign?.campaignId,
+        campaignTitle: selectedCampaign?.title,
+        page: mergedContext.currentPage,
+      },
+      ipAddress: req.ip,
+    });
+
     res.json({ success: true, ...answer });
   } catch (err) {
     res.status(502).json({
@@ -3872,6 +4212,91 @@ router.post('/demo/runs/:runId/simulate-webhooks', authenticate, async (req: Aut
   }
 
   res.json({ success: true, simulatedEvents });
+});
+
+// 11. Super Admin Audit Log (end-to-end activity, campaign changes, screens, chatbot questions)
+router.get('/audit-logs', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user || req.user.role !== 'Super Admin') {
+    res.status(403).json({ success: false, message: 'Only Super Admin can access the Audit Log.' });
+    return;
+  }
+  const actorId = typeof req.query.actorId === 'string' ? req.query.actorId.trim() : '';
+  const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+  const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+  const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+  const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+  const page = Math.max(1, Number(req.query.page || 1));
+  const pageSize = Math.min(200, Math.max(10, Number(req.query.pageSize || 50)));
+
+  const filter: Record<string, unknown> = {};
+  if (actorId) filter.actorId = actorId;
+  if (category && category !== 'all') filter.category = category;
+  if (from || to) {
+    const dateFilter: Record<string, Date> = {};
+    if (from) dateFilter.$gte = new Date(`${from}T00:00:00+05:30`);
+    if (to) dateFilter.$lte = new Date(`${to}T23:59:59+05:30`);
+    filter.createdAt = dateFilter;
+  }
+  if (search) {
+    const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    filter.$or = [{ details: rx }, { action: rx }, { actorName: rx }, { actorRole: rx }, { resourceId: rx }];
+  }
+
+  const [total, logs, users, categoryCounts] = await Promise.all([
+    AuditLogModel.countDocuments(filter),
+    AuditLogModel.find(filter)
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * pageSize)
+      .limit(pageSize)
+      .lean(),
+    UserModel.find({}).select('userId name role email').sort({ name: 1 }).lean(),
+    AuditLogModel.aggregate<{ _id: string; count: number }>([
+      { $group: { _id: '$category', count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  res.json({
+    success: true,
+    total,
+    page,
+    pageSize,
+    logs: logs.map((l) => ({
+      ...l,
+      timestampIst: l.createdAt ? formatIstDisplay(l.createdAt) : '-',
+    })),
+    users,
+    categoryCounts: Object.fromEntries(categoryCounts.map((c) => [c._id || 'system', c.count])),
+  });
+});
+
+router.get('/audit-logs/export', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user || req.user.role !== 'Super Admin') {
+    res.status(403).json({ success: false, message: 'Only Super Admin can export the Audit Log.' });
+    return;
+  }
+  const logs = await AuditLogModel.find({}).sort({ createdAt: -1 }).limit(2000).lean();
+  const esc = (v: unknown) => {
+    const s = String(v ?? '');
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = ['Timestamp (IST)', 'User', 'Role', 'Category', 'Action', 'Resource Type', 'Resource ID', 'Details'].map(esc).join(',');
+  const rows = logs.map((l) =>
+    [
+      l.createdAt ? formatIstDisplay(l.createdAt) : '-',
+      l.actorName,
+      l.actorRole,
+      l.category || 'system',
+      l.action,
+      l.resourceType,
+      l.resourceId,
+      l.details,
+    ]
+      .map(esc)
+      .join(',')
+  );
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="aph_audit_log_${new Date().toISOString().slice(0, 10)}.csv"`);
+  res.send('\uFEFF' + header + '\r\n' + rows.join('\r\n'));
 });
 
 export default router;

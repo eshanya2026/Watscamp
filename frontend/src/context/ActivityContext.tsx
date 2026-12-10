@@ -37,6 +37,7 @@ function resolvePageTitle(pathname: string): string {
   if (pathname.startsWith('/live')) return 'Live Monitor';
   if (pathname.startsWith('/employees')) return 'Employee Directory';
   if (pathname.startsWith('/reports')) return 'Reports';
+  if (pathname.startsWith('/auditlog')) return 'Audit Log';
   if (pathname.startsWith('/settings')) return 'Settings';
   return 'APH Connect';
 }
@@ -66,6 +67,7 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
   });
 
   const lastVisitedRef = useRef<string>('');
+  const isHiddenRef = useRef<boolean>(typeof document !== 'undefined' && document.visibilityState === 'hidden');
   const screenEnterRef = useRef<{ page: string; pageTitle: string; enteredAt: number }>({
     page: location.pathname,
     pageTitle: resolvePageTitle(location.pathname),
@@ -74,25 +76,29 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
   const pageTitle = resolvePageTitle(location.pathname);
   const currentPage = `${location.pathname}${location.search}`;
 
-  const flushScreenTime = useCallback(() => {
-    if (!user) return;
-    const now = Date.now();
-    const elapsedSec = Math.round((now - screenEnterRef.current.enteredAt) / 1000);
-    if (elapsedSec < 2) return;
-    const prev = screenEnterRef.current;
-    screenEnterRef.current = { ...prev, enteredAt: now };
-    apiFetch('/activity/track', {
-      method: 'POST',
-      keepalive: true,
-      body: JSON.stringify({
-        page: prev.page,
-        actionType: 'screen_time',
-        summary: `Spent ${elapsedSec}s on ${prev.pageTitle}`,
-        durationSeconds: elapsedSec,
-        metadata: { screenTitle: prev.pageTitle },
-      }),
-    }).catch(() => {});
-  }, [user]);
+  const flushScreenTime = useCallback(
+    (force = false) => {
+      if (!user) return;
+      if (!force && isHiddenRef.current) return;
+      const now = Date.now();
+      const elapsedSec = Math.round((now - screenEnterRef.current.enteredAt) / 1000);
+      if (elapsedSec < 2) return;
+      const prev = screenEnterRef.current;
+      screenEnterRef.current = { ...prev, enteredAt: now };
+      apiFetch('/activity/track', {
+        method: 'POST',
+        keepalive: true,
+        body: JSON.stringify({
+          page: prev.page,
+          actionType: 'screen_time',
+          summary: `Spent ${elapsedSec}s on ${prev.pageTitle}`,
+          durationSeconds: elapsedSec,
+          metadata: { screenTitle: prev.pageTitle },
+        }),
+      }).catch(() => {});
+    },
+    [user]
+  );
 
   const trackAction = useCallback(
     (actionType: string, summary: string, metadata?: Record<string, unknown>) => {
@@ -142,7 +148,7 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
     if (lastVisitedRef.current === currentPage) return;
 
     if (lastVisitedRef.current) {
-      flushScreenTime();
+      flushScreenTime(true);
     }
     screenEnterRef.current = {
       page: location.pathname,
@@ -153,7 +159,7 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
 
     // Reset page-specific state when switching main route, keeping pathname info
     setPageState({ pathname: location.pathname, search: location.search });
-    trackAction('visit_page', `Visited ${pageTitle} (${location.pathname})`, {
+    trackAction('visit_page', `Visited ${pageTitle}`, {
       pathname: location.pathname,
       search: location.search,
     });
@@ -161,16 +167,23 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!user) return;
-    const timer = setInterval(() => flushScreenTime(), 30000);
-    const onHide = () => {
-      if (document.visibilityState === 'hidden') flushScreenTime();
+    const timer = setInterval(() => flushScreenTime(false), 30000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushScreenTime(true);
+        isHiddenRef.current = true;
+      } else {
+        isHiddenRef.current = false;
+        screenEnterRef.current.enteredAt = Date.now();
+      }
     };
-    window.addEventListener('pagehide', flushScreenTime);
-    document.addEventListener('visibilitychange', onHide);
+    const onPageHide = () => flushScreenTime(true);
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       clearInterval(timer);
-      window.removeEventListener('pagehide', flushScreenTime);
-      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [flushScreenTime, user]);
 

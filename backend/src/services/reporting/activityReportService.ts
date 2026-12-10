@@ -335,46 +335,203 @@ export async function generateActivityReport(format: 'excel' | 'pdf' | 'docx' | 
 
   if (format === 'pdf') {
     const buffer = await new Promise<Buffer>((resolve, reject) => {
-      const doc = new PDFDocument({ size: 'A4', margin: 36 });
+      const doc = new PDFDocument({ size: 'A4', margin: 36, bufferPages: true });
       const chunks: Buffer[] = [];
       doc.on('data', (c: Buffer) => chunks.push(c));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
 
-      doc.roundedRect(36, 32, doc.page.width - 72, 48, 8).fill('#074742');
-      doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(14).text('APH Connect — User Activity & Screen Time Report', 48, 46);
-      doc.fillColor('#CCFBF1').font('Helvetica').fontSize(8.5).text(`Generated: ${bundle.generatedAtIst}`, 48, 64);
+      const pageW = doc.page.width - 72;
+      const drawTable = (
+        title: string,
+        headers: Array<{ label: string; width: number }>,
+        rows: string[][],
+        startY: number
+      ): number => {
+        let cy = startY;
+        if (cy > 690) {
+          doc.addPage();
+          cy = 40;
+        }
+        doc.fillColor('#074742').font('Helvetica-Bold').fontSize(11).text(title, 36, cy);
+        cy += 18;
 
-      let y = 96;
-      doc.fillColor('#074742').font('Helvetica-Bold').fontSize(11).text('1. Login / User Campaign Creation & Screen Time', 36, y);
-      y += 18;
+        const drawHeader = () => {
+          doc.roundedRect(36, cy, pageW, 22, 3).fill('#074742');
+          let hx = 42;
+          doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(8);
+          for (const h of headers) {
+            doc.text(h.label, hx, cy + 7, { width: h.width - 8 });
+            hx += h.width;
+          }
+          cy += 22;
+        };
+        drawHeader();
+
+        rows.forEach((row, rIdx) => {
+          doc.font('Helvetica').fontSize(8);
+          let maxH = 14;
+          row.forEach((cell, cIdx) => {
+            const h = doc.heightOfString(cell || '-', { width: headers[cIdx].width - 8 });
+            if (h > maxH) maxH = h;
+          });
+          const rowH = maxH + 10;
+          if (cy + rowH > 775) {
+            doc.addPage();
+            cy = 40;
+            drawHeader();
+          }
+          doc
+            .rect(36, cy, pageW, rowH)
+            .fillAndStroke(rIdx % 2 === 1 ? '#F7FAF9' : '#FFFFFF', '#E2E8F0');
+          let cx = 42;
+          row.forEach((cell, cIdx) => {
+            doc
+              .fillColor(cIdx === 0 ? '#0F172A' : '#334155')
+              .font(cIdx === 0 ? 'Helvetica-Bold' : 'Helvetica')
+              .fontSize(8)
+              .text(cell || '-', cx, cy + 5, { width: headers[cIdx].width - 8 });
+            cx += headers[cIdx].width;
+          });
+          cy += rowH;
+        });
+        return cy + 14;
+      };
+
+      // Header Banner
+      doc.roundedRect(36, 32, pageW, 50, 8).fill('#074742');
+      doc
+        .fillColor('#FFFFFF')
+        .font('Helvetica-Bold')
+        .fontSize(14)
+        .text('APH Connect — User Activity & Screen Time Report', 48, 44);
+      doc
+        .fillColor('#CCFBF1')
+        .font('Helvetica')
+        .fontSize(8.5)
+        .text(`Generated: ${bundle.generatedAtIst}`, 48, 63);
+
+      let y = 94;
+
+      // Top KPI Cards
+      const topCreator = bundle.users.find((u) => u.campaignsCreated > 0);
+      const topDept = bundle.departments[0];
+      const totalScreenAll = bundle.users.reduce((s, u) => s + u.totalScreenSeconds, 0);
+      const kpis = [
+        { label: 'Active Logins', value: String(bundle.users.length), color: '#074742' },
+        { label: 'Total Campaigns', value: String(bundle.campaigns.length), color: '#0D9488' },
+        { label: 'Total Screen Time', value: formatDurationHuman(totalScreenAll), color: '#2563EB' },
+        {
+          label: 'Top Creator / Dept',
+          value: topCreator ? `${topCreator.role} (${topCreator.campaignsCreated})` : topDept?.department || '-',
+          color: '#6D28D9',
+        },
+      ];
+      const boxW = (pageW - 18) / 4;
+      kpis.forEach((k, idx) => {
+        const bx = 36 + idx * (boxW + 6);
+        doc.roundedRect(bx, y, boxW, 44, 5).fillAndStroke('#FFFFFF', '#D6E2DF');
+        doc.fillColor('#64748B').font('Helvetica').fontSize(7.5).text(k.label, bx + 8, y + 7, { width: boxW - 16 });
+        doc.fillColor(k.color).font('Helvetica-Bold').fontSize(10).text(k.value, bx + 8, y + 21, { width: boxW - 16 });
+      });
+      y += 56;
+
+      // Visual Bar Chart of Screen Time by Screen
+      const screenTotals = new Map<string, number>();
       for (const u of bundle.users) {
-        if (y > 720) { doc.addPage(); y = 40; }
-        doc.fillColor('#0F172A').font('Helvetica-Bold').fontSize(9.5).text(
-          `${u.name} (${u.role}) — Created: ${u.campaignsCreated} | Creation Time: ${formatDurationHuman(u.campaignCreationSeconds)} | Total Screen Time: ${formatDurationHuman(u.totalScreenSeconds)}`,
-          36,
-          y
-        );
-        y += 14;
-        if (u.screens.length) {
-          doc.fillColor('#475569').font('Helvetica').fontSize(8.2).text(
-            `Screens: ${u.screens.map((s) => `${s.screen} (${formatDurationHuman(s.seconds)})`).join(', ')}`,
-            46,
-            y,
-            { width: doc.page.width - 92 }
-          );
-          y += 16;
+        for (const s of u.screens) {
+          screenTotals.set(s.screen, (screenTotals.get(s.screen) || 0) + s.seconds);
         }
       }
-      y += 10;
-      if (y > 700) { doc.addPage(); y = 40; }
-      doc.fillColor('#074742').font('Helvetica-Bold').fontSize(11).text('2. Top Departments by Campaign Count', 36, y);
-      y += 18;
-      for (const d of bundle.departments.slice(0, 12)) {
-        if (y > 740) { doc.addPage(); y = 40; }
-        doc.fillColor('#1E293B').font('Helvetica').fontSize(9).text(`${d.department}: ${d.campaignCount} campaigns (${d.totalRecipients} recipients)`, 42, y);
-        y += 14;
+      const screenBars = Array.from(screenTotals.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6);
+      if (screenBars.length > 0) {
+        const chartH = 126;
+        doc.roundedRect(36, y, pageW, chartH, 6).fillAndStroke('#F7FAF9', '#D6E2DF');
+        doc.fillColor('#074742').font('Helvetica-Bold').fontSize(10).text('Time Spent by Screen (All Logins)', 48, y + 10);
+        const cTop = y + 32;
+        const cBot = y + chartH - 26;
+        const maxSec = Math.max(1, ...screenBars.map((b) => b[1]));
+        const slotW = (pageW - 24) / screenBars.length;
+        const bw = Math.min(40, slotW * 0.55);
+        doc.moveTo(48, cBot).lineTo(36 + pageW - 12, cBot).strokeColor('#CBD5E1').lineWidth(0.8).stroke();
+        screenBars.forEach(([label, secs], idx) => {
+          const bx = 48 + idx * slotW + (slotW - bw) / 2;
+          const bh = Math.max(3, (secs / maxSec) * (cBot - cTop - 12));
+          doc.roundedRect(bx, cBot - bh, bw, bh, 3).fill('#0D9488');
+          doc.fillColor('#0F172A').font('Helvetica-Bold').fontSize(7.5).text(formatDurationHuman(secs), bx - 6, cBot - bh - 11, { width: bw + 12, align: 'center' });
+          doc.fillColor('#475569').font('Helvetica').fontSize(7.2).text(label.slice(0, 15), bx - 10, cBot + 5, { width: bw + 20, align: 'center' });
+        });
+        y += chartH + 14;
       }
+
+      // 1. User & Screen Time Table
+      y = drawTable(
+        '1. Login / User Campaign Creation & Screen Time',
+        [
+          { label: 'User', width: 105 },
+          { label: 'Role', width: 52 },
+          { label: 'Created', width: 45 },
+          { label: 'Creation Time', width: 65 },
+          { label: 'Total Time', width: 58 },
+          { label: 'Screen Breakdown', width: pageW - 325 },
+        ],
+        bundle.users.map((u) => [
+          u.name,
+          u.role,
+          String(u.campaignsCreated),
+          formatDurationHuman(u.campaignCreationSeconds),
+          formatDurationHuman(u.totalScreenSeconds),
+          u.screens.length ? u.screens.map((s) => `${s.screen} (${formatDurationHuman(s.seconds)})`).join(', ') : 'No screen activity yet',
+        ]),
+        y
+      );
+
+      // 2. Department Table
+      if (bundle.departments.length > 0) {
+        y = drawTable(
+          '2. Department-Wise Campaign Count',
+          [
+            { label: 'Department', width: pageW - 180 },
+            { label: 'Campaigns', width: 80 },
+            { label: 'Target Recipients', width: 100 },
+          ],
+          bundle.departments.slice(0, 15).map((d) => [d.department, String(d.campaignCount), String(d.totalRecipients)]),
+          y
+        );
+      }
+
+      // 3. Campaign Creator Attribution Table
+      if (bundle.campaigns.length > 0) {
+        drawTable(
+          '3. Campaign Creator Attribution',
+          [
+            { label: 'Campaign', width: 165 },
+            { label: 'Created By', width: 100 },
+            { label: 'Role', width: 62 },
+            { label: 'Status', width: 68 },
+            { label: 'Created At (IST)', width: pageW - 395 },
+          ],
+          bundle.campaigns.slice(0, 20).map((c) => [c.title, c.creatorName, c.creatorRole, c.status, c.createdAtIst]),
+          y
+        );
+      }
+
+      // Page footers
+      const range = doc.bufferedPageRange();
+      for (let i = 0; i < range.count; i += 1) {
+        doc.switchToPage(i);
+        doc
+          .fillColor('#94A3B8')
+          .font('Helvetica')
+          .fontSize(7.5)
+          .text(`APH Connect · Page ${i + 1} of ${range.count}`, 36, doc.page.height - 26, {
+            width: pageW,
+            align: 'right',
+          });
+      }
+
       doc.end();
     });
     return {

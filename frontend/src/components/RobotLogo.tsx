@@ -6,7 +6,7 @@
 export function RobotLogo({ className = '' }: { className?: string }) {
   return (
     <svg viewBox="0 0 512 512" aria-hidden="true" className={`cora-robot ${className}`}>
-      <rect width="512" height="512" fill="#0E8F8F" />
+      <rect width="512" height="512" fill="#074742" />
       <g fill="#fff">
         {/* antenna */}
         <circle cx="256" cy="156" r="24" />
@@ -19,8 +19,8 @@ export function RobotLogo({ className = '' }: { className?: string }) {
       <path d="M156 355 V281 A73 73 0 0 1 229 208 H283 A73 73 0 0 1 356 281 V355 A12 12 0 0 1 344 367 H168 A12 12 0 0 1 156 355 Z"
         fill="none" stroke="#fff" strokeWidth="24" strokeLinejoin="round" />
       {/* the thin notch where each ear meets the head */}
-      <rect x="143" y="305" width="26" height="12" fill="#0E8F8F" />
-      <rect x="343" y="305" width="26" height="12" fill="#0E8F8F" />
+      <rect x="143" y="305" width="26" height="12" fill="#074742" />
+      <rect x="343" y="305" width="26" height="12" fill="#074742" />
       {/* open eyes (blink) */}
       <g className="cora-eyes-open" fill="#fff">
         <ellipse className="cora-eye" cx="212" cy="302" rx="17" ry="21" />

@@ -9,6 +9,7 @@ import {
   Menu,
   Radio,
   Settings,
+  ShieldCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -61,6 +62,10 @@ export function Layout() {
   const { user, runtime, logout } = useAuth();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const location = useLocation();
+  const visibleNavItems =
+    user?.role === 'Super Admin'
+      ? [...NAV_ITEMS, { label: 'Audit Log', to: '/auditlog', icon: ShieldCheck } as const]
+      : NAV_ITEMS;
 
   useEffect(() => {
     setDrawerOpen(false);
@@ -118,7 +123,7 @@ export function Layout() {
               </button>
             </div>
             <nav aria-label="Main navigation" className="p-3 space-y-1.5 flex-1">
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const isCampaignChild =
                   item.to === '/campaigns' && location.pathname.startsWith('/campaigns');
@@ -183,7 +188,7 @@ export function Layout() {
         </div>
 
         <nav aria-label="Main navigation" className="p-2.5 xl:p-3 space-y-1.5 flex-1">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isCampaignChild =
               item.to === '/campaigns' && location.pathname.startsWith('/campaigns');
