@@ -122,7 +122,17 @@ function recordDraftVersion(
   });
 }
 
-async function syncOrSubmitDraftTemplate(draft: ICampaignDraft): Promise<void> {
+function resolvePublicRequestOrigin(req?: Request): string | undefined {
+  if (!req) return undefined;
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!rawHost) return undefined;
+  const hostOnly = rawHost.split(':')[0].toLowerCase();
+  if (hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '0.0.0.0') return undefined;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  return `${proto}://${rawHost}`;
+}
+
+async function syncOrSubmitDraftTemplate(draft: ICampaignDraft, publicOrigin?: string): Promise<void> {
   if (!draft.body.trim()) return;
 
   if (draft.providerTemplateName) {
@@ -179,6 +189,7 @@ async function syncOrSubmitDraftTemplate(draft: ICampaignDraft): Promise<void> {
       templateMode: draft.templateMode,
       fixedTemplateName: draft.fixedTemplateName,
       mediaAttachment: draft.mediaAttachment || null,
+      publicOrigin,
       demoSimulatePending: WatiAdapter.isDemoMode(),
       demoApprovalDelayMs: WatiAdapter.isDemoMode() ? 2500 : undefined,
     });
@@ -1151,7 +1162,7 @@ router.post('/drafts', authenticate, async (req: AuthRequest, res: Response) => 
 
     if (draft.providerTemplateName) {
       try {
-        await syncOrSubmitDraftTemplate(draft);
+        await syncOrSubmitDraftTemplate(draft, resolvePublicRequestOrigin(req));
         await draft.save();
       } catch {
         // Non-fatal on draft open; live polling or confirm will report explicit provider error
@@ -1324,7 +1335,7 @@ router.get('/drafts/:draftId', authenticate, async (req: AuthRequest, res: Respo
     try {
       const prevStatus = draft.providerTemplateStatus;
       const prevName = draft.providerTemplateName;
-      await syncOrSubmitDraftTemplate(draft);
+      await syncOrSubmitDraftTemplate(draft, resolvePublicRequestOrigin(req));
       if (draft.providerTemplateStatus !== prevStatus || draft.providerTemplateName !== prevName) {
         await draft.save();
       }
@@ -1356,7 +1367,7 @@ router.get('/drafts/:draftId/template-status', authenticate, async (req: AuthReq
   try {
     const prevStatus = draft.providerTemplateStatus;
     const prevName = draft.providerTemplateName;
-    await syncOrSubmitDraftTemplate(draft);
+    await syncOrSubmitDraftTemplate(draft, resolvePublicRequestOrigin(req));
     if (draft.providerTemplateStatus !== prevStatus || draft.providerTemplateName !== prevName) {
       await draft.save();
     }
@@ -3410,6 +3421,7 @@ router.post('/runs', authenticate, async (req: AuthRequest, res: Response) => {
         templateMode: draft.templateMode,
         fixedTemplateName: draft.fixedTemplateName,
         mediaAttachment: draft.mediaAttachment || null,
+        publicOrigin: resolvePublicRequestOrigin(req),
         demoSimulatePending: WatiAdapter.isDemoMode() ? input.demoSimulatePending : undefined,
         demoApprovalDelayMs: WatiAdapter.isDemoMode() ? input.demoApprovalDelayMs : undefined,
       });

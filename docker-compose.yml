@@ -47,7 +47,8 @@ services:
       NODE_ENV: production
       MONGODB_URI: mongodb://mongo:3006/mapims_watscamp
       RUST_DISPATCHER_URL: http://rust-dispatcher:4010
-      FRONTEND_ORIGIN: http://localhost:1006
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:1006}
+      PUBLIC_MEDIA_ORIGIN: ${PUBLIC_MEDIA_ORIGIN:-}
       CAMPAIGN_RULES_PATH: /app/shared/campaign-rules.json
       EMPLOYEE_MASTER_PATH: /app/emp list/Employee List-19.11.2026.xlsx
     ports:

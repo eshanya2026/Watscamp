@@ -49,6 +49,7 @@ export interface TemplateSubmissionInput {
     fileName: string;
     url: string;
   } | null;
+  publicOrigin?: string;
   parameters?: Array<{ name: string; value: string }>;
   demoSimulatePending?: boolean;
   demoApprovalDelayMs?: number;
@@ -466,8 +467,18 @@ export class WatiAdapter {
     let mediaParam: { paramName: string; paramValue: string } | null = null;
     if (hasMediaHeader && input.mediaAttachment) {
       const rawMediaUrl = input.mediaAttachment.url.trim();
-      const baseOrigin = (ENV.FRONTEND_ORIGIN || 'http://localhost:1006').replace(/\/$/, '');
+      const baseOrigin = (
+        ENV.PUBLIC_MEDIA_ORIGIN ||
+        input.publicOrigin ||
+        ENV.FRONTEND_ORIGIN ||
+        'http://localhost:1006'
+      ).replace(/\/$/, '');
       const resolvedMediaUrl = rawMediaUrl.startsWith('/') ? `${baseOrigin}${rawMediaUrl}` : rawMediaUrl;
+      if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(resolvedMediaUrl)) {
+        throw new Error(
+          `Meta WhatsApp cannot fetch uploaded files from localhost (${resolvedMediaUrl}). For Image/PDF/Video templates in Live mode, paste a public HTTPS file URL in chat, set PUBLIC_MEDIA_ORIGIN, or run from your public domain.`
+        );
+      }
       mediaParam = { paramName: '1', paramValue: resolvedMediaUrl };
       payload.header = {
         type: input.mediaAttachment.kind.toUpperCase(),
@@ -494,8 +505,14 @@ export class WatiAdapter {
     const json = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     if (!response.ok || (json.ok === false && !json.result)) {
       console.error('[WATI Template Submit Error]', JSON.stringify({ submitUrl, payload, status: response.status, json }));
+      const errObj = (typeof json.error === 'object' && json.error !== null ? json.error : {}) as {
+        message?: string;
+        error_user_msg?: string;
+        error_user_title?: string;
+      };
       const errDetail =
-        (json.error as { message?: string })?.message ||
+        errObj.error_user_msg ||
+        errObj.message ||
         (json.message as string) ||
         (typeof json.error === 'string' ? json.error : '') ||
         `HTTP ${response.status} from Meta WhatsApp template endpoint`;

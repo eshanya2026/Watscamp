@@ -48,5 +48,6 @@ export const ENV = {
   EMPLOYEE_MASTER_PATH: process.env.EMPLOYEE_MASTER_PATH || '',
   SEED_TEST_CONTACTS: process.env.SEED_TEST_CONTACTS || '',
   FRONTEND_ORIGIN: process.env.FRONTEND_ORIGIN || 'http://localhost:5173',
+  PUBLIC_MEDIA_ORIGIN: (process.env.PUBLIC_MEDIA_ORIGIN || '').replace(/\/+$/, ''),
 } as const;
 
