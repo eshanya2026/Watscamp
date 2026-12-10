@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
   Plus,
+  RefreshCw,
   Settings as SettingsIcon,
   ShieldCheck,
   UserPlus,
   Users,
+  Wifi,
 } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -20,6 +23,40 @@ interface ManagedUser {
   role: 'Super Admin' | 'HR' | 'MS' | 'MD';
   active: boolean;
   lastLoginIst: string;
+}
+
+interface WatiSettingsInfo {
+  mode: string;
+  apiBaseUrl: string;
+  channelNumber: string;
+  tokenConfigured: boolean;
+  maskedToken: string;
+  webhookSecretConfigured: boolean;
+  webhookPath: string;
+  stats: {
+    todayCount: number;
+    overallCount: number;
+    rateLimit429Count: number;
+    failedCount: number;
+    byOperation: Array<{ operation: string; total: number; okCount: number; errCount: number }>;
+    recentLogs: Array<{
+      id: string;
+      operation: string;
+      method: string;
+      endpoint: string;
+      statusCode: number;
+      ok: boolean;
+      durationMs: number;
+      errorMessage: string;
+      timestampIst: string;
+    }>;
+  };
+  dbCounts: {
+    liveTemplates: number;
+    approvedTemplates: number;
+    pendingTemplates: number;
+    totalDispatchedRecipients: number;
+  };
 }
 
 const ROLES: Array<'Super Admin' | 'HR' | 'MS' | 'MD'> = ['Super Admin', 'HR', 'MS', 'MD'];
@@ -51,6 +88,12 @@ export function SettingsPage() {
   const [resetTargetId, setResetTargetId] = useState<string | null>(null);
   const [resetPasswordVal, setResetPasswordVal] = useState('');
 
+  // Super Admin WATI settings & usage state
+  const [watiInfo, setWatiInfo] = useState<WatiSettingsInfo | null>(null);
+  const [watiLoading, setWatiLoading] = useState(false);
+  const [watiTesting, setWatiTesting] = useState(false);
+  const [watiTestResult, setWatiTestResult] = useState<{ ok: boolean; statusCode: number; message: string } | null>(null);
+
   const loadUsers = useCallback(async () => {
     if (!isSuperAdmin) return;
     setUsersLoading(true);
@@ -64,9 +107,43 @@ export function SettingsPage() {
     }
   }, [isSuperAdmin]);
 
+  const loadWatiInfo = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    setWatiLoading(true);
+    try {
+      const res = await apiFetch<{ success: boolean; wati: WatiSettingsInfo }>('/settings/wati');
+      setWatiInfo(res.wati);
+    } catch {
+      // ignore
+    } finally {
+      setWatiLoading(false);
+    }
+  }, [isSuperAdmin]);
+
   useEffect(() => {
     void loadUsers();
-  }, [loadUsers]);
+    void loadWatiInfo();
+  }, [loadUsers, loadWatiInfo]);
+
+  async function handleTestWati() {
+    setWatiTesting(true);
+    setWatiTestResult(null);
+    try {
+      const res = await apiFetch<{ success: boolean; ok: boolean; statusCode: number; message: string }>('/settings/wati/test', {
+        method: 'POST',
+      });
+      setWatiTestResult({ ok: res.ok, statusCode: res.statusCode, message: res.message });
+      await loadWatiInfo();
+    } catch (err) {
+      setWatiTestResult({
+        ok: false,
+        statusCode: 0,
+        message: err instanceof Error ? err.message : 'WATI connection test failed.',
+      });
+    } finally {
+      setWatiTesting(false);
+    }
+  }
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
@@ -524,6 +601,199 @@ export function SettingsPage() {
               </tbody>
             </table>
           </div>
+        </section>
+      )}
+
+      {/* WATI & WhatsApp Gateway (Super Admin Only) */}
+      {isSuperAdmin && (
+        <section className="ops-card p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#EBF0EB]">
+            <div className="flex items-start gap-3">
+              <span className="w-10 h-10 rounded-xl bg-[#E2F0ED] text-[#074742] flex items-center justify-center shrink-0">
+                <Wifi className="w-5 h-5" aria-hidden="true" />
+              </span>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="section-title">WATI &amp; WhatsApp Gateway</h2>
+                  <span
+                    className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold uppercase ${
+                      watiInfo?.mode === 'live'
+                        ? 'bg-[#DCFCE7] text-[#166534]'
+                        : 'bg-[#FEF3C7] text-[#92400E]'
+                    }`}
+                  >
+                    {watiInfo?.mode || runtime?.watiMode || 'demo'} mode
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[#E2F0ED] px-2.5 py-0.5 text-[11px] font-semibold text-[#074742]">
+                    <ShieldCheck className="w-3 h-3" /> Super Admin Only
+                  </span>
+                </div>
+                <p className="text-[13.5px] text-[#526663] mt-0.5">
+                  Gateway connection status, webhook path, live template counts, and WATI API call tracking.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadWatiInfo()}
+                disabled={watiLoading}
+                className="btn-secondary h-9 px-3 text-[12.5px] inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${watiLoading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleTestWati()}
+                disabled={watiTesting}
+                className="btn-primary h-9 px-3.5 text-[13px] inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <Activity className="w-4 h-4" />
+                {watiTesting ? 'Testing…' : 'Test Connection'}
+              </button>
+            </div>
+          </div>
+
+          {watiTestResult && (
+            <div
+              role="status"
+              className={`rounded-xl border px-3.5 py-2.5 text-[13px] flex items-center justify-between gap-2 ${
+                watiTestResult.ok
+                  ? 'border-[#A6CBC4] bg-[#E2F0ED] text-[#074742]'
+                  : 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
+              }`}
+            >
+              <span>{watiTestResult.message}</span>
+              <span className="text-[11.5px] font-semibold uppercase">HTTP {watiTestResult.statusCode || 'ERR'}</span>
+            </div>
+          )}
+
+          {watiInfo && (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[13px]">
+                <div className="rounded-xl border border-[#DCE3DD] bg-[#F7FAF9] p-3.5">
+                  <div className="text-[11.5px] text-[#607572] font-medium">API Base URL</div>
+                  <div className="mt-1 font-medium text-[#18251F] truncate" title={watiInfo.apiBaseUrl}>
+                    {watiInfo.apiBaseUrl}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#DCE3DD] bg-[#F7FAF9] p-3.5">
+                  <div className="text-[11.5px] text-[#607572] font-medium">API Token</div>
+                  <div className="mt-1 font-mono text-[12.5px] text-[#18251F]">
+                    {watiInfo.tokenConfigured ? watiInfo.maskedToken : 'Missing'}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#DCE3DD] bg-[#F7FAF9] p-3.5">
+                  <div className="text-[11.5px] text-[#607572] font-medium">Channel Number</div>
+                  <div className="mt-1 font-medium text-[#18251F]">{watiInfo.channelNumber}</div>
+                </div>
+                <div className="rounded-xl border border-[#DCE3DD] bg-[#F7FAF9] p-3.5">
+                  <div className="text-[11.5px] text-[#607572] font-medium">Webhook Endpoint</div>
+                  <div className="mt-1 font-mono text-[12px] text-[#18251F]">
+                    {watiInfo.webhookPath}{' '}
+                    <span className="text-[#607572]">
+                      ({watiInfo.webhookSecretConfigured ? 'Secret OK' : 'No secret'})
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="rounded-xl border border-[#DCE3DD] bg-white p-4">
+                  <div className="text-[12px] text-[#607572] font-medium">Today&apos;s WATI Calls</div>
+                  <div className="mt-1 text-[24px] font-semibold text-[#074742] tabular-nums">
+                    {watiInfo.stats.todayCount}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#DCE3DD] bg-white p-4">
+                  <div className="text-[12px] text-[#607572] font-medium">Overall Logged Calls</div>
+                  <div className="mt-1 text-[24px] font-semibold text-[#18251F] tabular-nums">
+                    {watiInfo.stats.overallCount}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#DCE3DD] bg-white p-4">
+                  <div className="text-[12px] text-[#607572] font-medium">Rate Limit Hits (429)</div>
+                  <div className={`mt-1 text-[24px] font-semibold tabular-nums ${watiInfo.stats.rateLimit429Count > 0 ? 'text-[#B91C1C]' : 'text-[#18251F]'}`}>
+                    {watiInfo.stats.rateLimit429Count}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#DCE3DD] bg-white p-4">
+                  <div className="text-[12px] text-[#607572] font-medium">Live Templates</div>
+                  <div className="mt-1 text-[24px] font-semibold text-[#18251F] tabular-nums">
+                    {watiInfo.dbCounts.liveTemplates}
+                  </div>
+                  <div className="text-[11.5px] text-[#607572] mt-0.5">
+                    {watiInfo.dbCounts.approvedTemplates} approved · {watiInfo.dbCounts.pendingTemplates} pending
+                  </div>
+                </div>
+              </div>
+
+              {watiInfo.stats.byOperation.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {watiInfo.stats.byOperation.map((op) => (
+                    <span
+                      key={op.operation}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCE3DD] bg-[#F7FAF9] px-2.5 py-1 text-[12px] text-[#334155]"
+                    >
+                      <span className="font-semibold text-[#074742]">{op.operation}</span>
+                      <span className="tabular-nums">{op.total}</span>
+                      {op.errCount > 0 && (
+                        <span className="text-[#B91C1C] tabular-nums">({op.errCount} err)</span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="overflow-x-auto rounded-xl border border-[#DCE3DD]">
+                <table className="w-full text-left text-[12.5px]">
+                  <thead className="bg-[#EEF4F2] text-[#074742] font-semibold border-b border-[#DCE3DD]">
+                    <tr>
+                      <th className="px-4 py-2.5">Time (IST)</th>
+                      <th className="px-4 py-2.5">Operation</th>
+                      <th className="px-4 py-2.5">Endpoint</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5 text-right">Latency</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EBF0EB] bg-white">
+                    {watiInfo.stats.recentLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-6 text-center text-[#607572]">
+                          No WATI API calls logged yet. Click &ldquo;Test Connection&rdquo; or submit a template to see live call logs.
+                        </td>
+                      </tr>
+                    ) : (
+                      watiInfo.stats.recentLogs.map((log) => (
+                        <tr key={log.id} className="hover:bg-[#F7FAF9]">
+                          <td className="px-4 py-2.5 whitespace-nowrap text-[#526663] tabular-nums">{log.timestampIst}</td>
+                          <td className="px-4 py-2.5 font-medium text-[#18251F]">{log.operation}</td>
+                          <td className="px-4 py-2.5 font-mono text-[11.5px] text-[#526663]">
+                            {log.method} {log.endpoint}
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <span
+                              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                log.ok
+                                  ? 'bg-[#DCFCE7] text-[#166534]'
+                                  : log.statusCode === 429
+                                    ? 'bg-[#FEF3C7] text-[#92400E]'
+                                    : 'bg-[#FEE2E2] text-[#991B1B]'
+                              }`}
+                            >
+                              {log.statusCode || 'ERR'}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-[#526663] tabular-nums">{log.durationMs} ms</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
         </section>
       )}
     </div>

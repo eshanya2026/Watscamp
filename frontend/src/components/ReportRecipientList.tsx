@@ -327,8 +327,8 @@ export const ReportRecipientList = forwardRef<HTMLElement, {
               <th scope="col" className="px-4 py-2.5 text-right font-semibold">Actions</th>
             </tr>
           </thead>
-          <tbody>
-            {loading ? (
+          <tbody className={`transition-opacity duration-200 ${loading && rows.length > 0 ? 'opacity-60' : 'opacity-100'}`}>
+            {loading && rows.length === 0 ? (
               Array.from({ length: 4 }, (_, i) => (
                 <tr key={i} className="border-t border-[#EEF3F1]"><td colSpan={8} className="px-5 py-3.5"><div className="h-4 animate-pulse rounded bg-[#EEF3F1]" /></td></tr>
               ))

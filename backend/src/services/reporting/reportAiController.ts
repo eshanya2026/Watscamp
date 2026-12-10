@@ -399,12 +399,97 @@ Return ONLY valid JSON matching the schema.`;
     return { handled: false };
   }
 
-  // 0. Campaign Status (specific or latest sent campaign)
+  // 0. Campaign Status (overall all campaigns OR specific/latest campaign)
   if (plan.intent === 'campaign_status') {
     const matched = await resolveCampaignsByQueries(
       plan.campaignNames || [],
       campaign?.campaignId || (userContext?.pageState?.campaignId as string | undefined)
     );
+    const isOverallQuery =
+      /\b(overall|all|total|every|summary)\b/i.test(question) &&
+      (!plan.campaignNames || plan.campaignNames.length === 0);
+
+    if (isOverallQuery) {
+      const allRuns = await CampaignRunModel.find({}).sort({ createdAt: -1 }).lean();
+      if (allRuns.length === 0) {
+        return {
+          handled: true,
+          answer: 'No campaigns have been launched or scheduled yet.',
+          interpretedFilters: ['Scope: All campaigns'],
+          providerUsed: 'database',
+        };
+      }
+      const allRecs = await RunRecipientModel.find({}).lean();
+      const recsByRun = new Map<string, typeof allRecs>();
+      for (const r of allRecs) {
+        const list = recsByRun.get(r.runId) || [];
+        list.push(r);
+        recsByRun.set(r.runId, list);
+      }
+
+      let totalRecipients = 0;
+      let totalSent = 0;
+      let totalDelivered = 0;
+      let totalRead = 0;
+      let totalReplied = 0;
+      let totalFailed = 0;
+      let totalPending = 0;
+      const statusCounts = new Map<string, number>();
+      const campaignLines: string[] = [];
+
+      for (const run of allRuns) {
+        statusCounts.set(run.status, (statusCounts.get(run.status) || 0) + 1);
+        const recs = recsByRun.get(run.runId) || [];
+        const total = recs.length || run.metrics?.totalDestinations || 0;
+        const sent = recs.filter((r) => ['sent', 'delivered', 'read'].includes(r.status) || r.sentAt).length || run.metrics?.sentCount || 0;
+        const delivered = recs.filter((r) => ['delivered', 'read'].includes(r.status) || r.deliveredAt).length || run.metrics?.deliveredCount || 0;
+        const read = recs.filter((r) => r.status === 'read' || r.readAt).length || run.metrics?.readCount || 0;
+        const failed = recs.filter((r) => r.status === 'failed').length || run.metrics?.failedCount || 0;
+        const pending = recs.filter((r) => ['pending', 'dispatching', 'reconciling'].includes(r.status)).length;
+        const replied = recs.filter((r) => Boolean(r.repliedAt)).length || run.metrics?.replyCount || 0;
+
+        totalRecipients += total;
+        totalSent += sent;
+        totalDelivered += delivered;
+        totalRead += read;
+        totalReplied += replied;
+        totalFailed += failed;
+        totalPending += pending;
+
+        if (sent === 0 && (run.status === 'Queued' || run.status === 'Scheduled' || pending === total)) {
+          const reason = run.holdReason ? ` (${run.holdReason.replace(/_/g, ' ')})` : '';
+          campaignLines.push(`"${run.title}" is ${run.status} and has not been sent yet (${total} pending${reason}).`);
+        } else {
+          campaignLines.push(
+            `"${run.title}" is ${run.status}: ${sent} of ${total} sent, ${delivered} delivered, ${read} read, ${replied} replied, ${failed} failed.`
+          );
+        }
+      }
+
+      const statusSummary = Array.from(statusCounts.entries())
+        .map(([st, cnt]) => `${cnt} ${st}`)
+        .join(', ');
+
+      return {
+        handled: true,
+        answer:
+          `Overall across ${allRuns.length} campaign${allRuns.length === 1 ? '' : 's'} (${statusSummary}), there are ${totalRecipients} total recipients: ${totalSent} sent, ${totalDelivered} delivered, ${totalRead} read, ${totalReplied} replied, ${totalFailed} failed, and ${totalPending} pending.\n\n` +
+          campaignLines.join(' '),
+        interpretedFilters: ['Scope: All campaigns'],
+        downloadAction: {
+          spec: {
+            mode: 'single',
+            format: plan.format || 'pdf',
+            campaignIds: allRuns.map((r) => r.campaignId),
+            includeCharts: true,
+          },
+          label: `Download Overall Campaign Report (${(plan.format || 'pdf').toUpperCase()})`,
+          format: plan.format || 'pdf',
+        },
+        providerUsed: 'database',
+      };
+    }
+
     const targetRun = matched[0]
       ? await CampaignRunModel.findOne({ campaignId: matched[0].campaignId }).sort({ createdAt: -1 }).lean()
       : await CampaignRunModel.findOne({}).sort({ createdAt: -1 }).lean();

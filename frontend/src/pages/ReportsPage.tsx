@@ -101,7 +101,6 @@ export function ReportsPage() {
 
   function showRecipients(metric: RecipientListMetric) {
     setListMetric(metric);
-    recipientSection.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   const kpis = report?.kpis;
@@ -230,7 +229,11 @@ export function ReportsPage() {
             return card.list ? (
               <button key={card.key} type="button" onClick={() => showRecipients(card.list!)} aria-pressed={active}
                 aria-label={`${card.label}: ${card.value}. Show these recipients`}
-                className={`ops-card p-5 text-left transition hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-2 focus-visible:outline-[#074742] ${active ? 'ring-2 ring-[#074742]/70' : ''}`}>
+                className={`cursor-pointer rounded-2xl border p-5 text-left transition-[background-color,border-color,box-shadow] duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#074742]/30 ${
+                  active
+                    ? 'border-[#89BFB6] bg-[#EFF7F5] shadow-[0_8px_20px_-6px_rgba(7,71,66,0.14)]'
+                    : 'border-[#CDDDD9] bg-white shadow-[0_4px_14px_-2px_rgba(4,42,38,0.08)] hover:border-[#9EC6BF] hover:bg-[#FAFDFC] hover:shadow-[0_8px_18px_-4px_rgba(4,42,38,0.11)]'
+                }`}>
                 {body}
               </button>
             ) : <div key={card.key} className="ops-card p-5">{body}</div>;

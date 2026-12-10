@@ -15,6 +15,7 @@ import { MessageVersionModel } from '../models/MessageVersion.js';
 import { CampaignRunModel } from '../models/CampaignRun.js';
 import { RunRecipientModel } from '../models/RunRecipient.js';
 import { ProviderTemplateModel } from '../models/ProviderTemplate.js';
+import { WatiApiLogModel } from '../models/WatiApiLog.js';
 import { InboundReplyModel } from '../models/InboundReply.js';
 import { AuditLogModel } from '../models/AuditLog.js';
 import { UserActivityModel } from '../models/UserActivity.js';
@@ -4309,6 +4310,111 @@ router.get('/audit-logs/export', authenticate, async (req: AuthRequest, res: Res
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="aph_audit_log_${new Date().toISOString().slice(0, 10)}.csv"`);
   res.send('\uFEFF' + header + '\r\n' + rows.join('\r\n'));
+});
+
+router.get('/settings/wati', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user || req.user.role !== 'Super Admin') {
+    res.status(403).json({ success: false, message: 'Only Super Admin can view WATI settings.' });
+    return;
+  }
+  const nowIstDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const startOfTodayIst = new Date(`${nowIstDate}T00:00:00+05:30`);
+
+  const [
+    overallCount,
+    todayCount,
+    rateLimit429Count,
+    failedCount,
+    byOperationAgg,
+    recentLogs,
+    liveTemplates,
+    approvedTemplates,
+    pendingTemplates,
+    totalDispatchedRecipients,
+  ] = await Promise.all([
+    WatiApiLogModel.countDocuments({}),
+    WatiApiLogModel.countDocuments({ createdAt: { $gte: startOfTodayIst } }),
+    WatiApiLogModel.countDocuments({ statusCode: 429 }),
+    WatiApiLogModel.countDocuments({ ok: false }),
+    WatiApiLogModel.aggregate<{ _id: string; total: number; okCount: number; errCount: number }>([
+      {
+        $group: {
+          _id: '$operation',
+          total: { $sum: 1 },
+          okCount: { $sum: { $cond: ['$ok', 1, 0] } },
+          errCount: { $sum: { $cond: ['$ok', 0, 1] } },
+        },
+      },
+      { $sort: { total: -1 } },
+    ]),
+    WatiApiLogModel.find({}).sort({ createdAt: -1 }).limit(20).lean(),
+    ProviderTemplateModel.countDocuments({ mode: 'live', status: { $ne: 'DELETED' } }),
+    ProviderTemplateModel.countDocuments({ mode: 'live', status: 'APPROVED' }),
+    ProviderTemplateModel.countDocuments({ mode: 'live', status: 'PENDING' }),
+    RunRecipientModel.countDocuments({}),
+  ]);
+
+  const token = ENV.WATI_API_TOKEN || '';
+  const maskedToken = token ? `${'•'.repeat(Math.max(4, Math.min(12, token.length - 4)))}${token.slice(-4)}` : 'Not configured';
+
+  res.json({
+    success: true,
+    wati: {
+      mode: ENV.WATI_MODE,
+      apiBaseUrl: ENV.WATI_API_BASE_URL || 'Not configured',
+      channelNumber: ENV.WATI_CHANNEL_NUMBER || 'Default',
+      tokenConfigured: Boolean(token),
+      maskedToken,
+      webhookSecretConfigured: Boolean(ENV.WATI_WEBHOOK_SECRET),
+      webhookPath: '/api/webhooks/wati',
+      stats: {
+        todayCount,
+        overallCount,
+        rateLimit429Count,
+        failedCount,
+        byOperation: byOperationAgg.map((o) => ({
+          operation: o._id,
+          total: o.total,
+          okCount: o.okCount,
+          errCount: o.errCount,
+        })),
+        recentLogs: recentLogs.map((l) => ({
+          id: String(l._id),
+          operation: l.operation,
+          method: l.method,
+          endpoint: l.endpoint,
+          statusCode: l.statusCode,
+          ok: l.ok,
+          durationMs: l.durationMs,
+          errorMessage: l.errorMessage || '',
+          timestampIst: l.createdAt ? formatIstDisplay(l.createdAt) : '-',
+        })),
+      },
+      dbCounts: {
+        liveTemplates,
+        approvedTemplates,
+        pendingTemplates,
+        totalDispatchedRecipients,
+      },
+    },
+  });
+});
+
+router.post('/settings/wati/test', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user || req.user.role !== 'Super Admin') {
+    res.status(403).json({ success: false, message: 'Only Super Admin can test WATI connection.' });
+    return;
+  }
+  const result = await WatiAdapter.testConnection();
+  recordAuditLog({
+    user: req.user,
+    category: 'system',
+    action: 'WATI_CONNECTION_TEST',
+    resourceType: 'wati',
+    resourceId: ENV.WATI_MODE,
+    details: `${result.ok ? 'Success' : 'Failed'} (${result.statusCode}): ${result.message}`,
+  });
+  res.json({ success: true, ...result });
 });
 
 export default router;

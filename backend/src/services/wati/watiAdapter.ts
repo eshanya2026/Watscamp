@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { ENV } from '../../config/env.js';
 import { CAMPAIGN_RULES, sanitizeTemplateParam } from '../../config/rules.js';
 import { ProviderTemplateModel, IProviderTemplate } from '../../models/ProviderTemplate.js';
+import { WatiApiLogModel } from '../../models/WatiApiLog.js';
 import { hasInlineFormatting, toWhatsAppText } from '../ai/messageFormatting.js';
 
 export const FIXED_TEMPLATE_CATEGORY = 'UTILITY' as const;
@@ -136,11 +137,99 @@ function getWatiOrigin(): string {
   }
 }
 
+async function watiFetchLogged(operation: string, targetUrl: string | URL, init?: RequestInit): Promise<Response> {
+  const started = Date.now();
+  const method = (init?.method || 'GET').toUpperCase();
+  const urlObj = typeof targetUrl === 'string' ? new URL(targetUrl) : targetUrl;
+  const endpoint = urlObj.pathname;
+  try {
+    const res = await fetch(targetUrl, init);
+    const durationMs = Date.now() - started;
+    void WatiApiLogModel.create({
+      operation,
+      method,
+      endpoint,
+      statusCode: res.status,
+      ok: res.ok,
+      durationMs,
+      ...(res.ok ? {} : { errorMessage: `HTTP ${res.status}` }),
+    }).catch(() => {});
+    return res;
+  } catch (err) {
+    const durationMs = Date.now() - started;
+    void WatiApiLogModel.create({
+      operation,
+      method,
+      endpoint,
+      statusCode: 0,
+      ok: false,
+      durationMs,
+      errorMessage: err instanceof Error ? err.message : 'Network error',
+    }).catch(() => {});
+    throw err;
+  }
+}
+
 const templateDeletions = new Set<string>();
 
 export class WatiAdapter {
   public static isDemoMode(): boolean {
     return ENV.WATI_MODE !== 'live';
+  }
+
+  public static async testConnection(): Promise<{
+    ok: boolean;
+    statusCode: number;
+    latencyMs: number;
+    message: string;
+  }> {
+    if (this.isDemoMode()) {
+      return {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 1,
+        message: 'Running in Demo mode (simulated WhatsApp gateway, 0 live WATI calls).',
+      };
+    }
+    if (!ENV.WATI_API_BASE_URL || !ENV.WATI_API_TOKEN) {
+      return {
+        ok: false,
+        statusCode: 0,
+        latencyMs: 0,
+        message: 'WATI_API_BASE_URL or WATI_API_TOKEN is missing.',
+      };
+    }
+    const started = Date.now();
+    const url = `${getWatiOrigin()}/api/ext/v3/messageTemplates?page_number=1&page_size=1`;
+    try {
+      const res = await watiFetchLogged('connectionTest', url, {
+        headers: { Authorization: `Bearer ${ENV.WATI_API_TOKEN}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      const latencyMs = Date.now() - started;
+      if (res.ok) {
+        return {
+          ok: true,
+          statusCode: res.status,
+          latencyMs,
+          message: `Connected to WATI Live API (HTTP ${res.status} in ${latencyMs} ms).`,
+        };
+      }
+      const text = (await res.text().catch(() => '')).slice(0, 200);
+      return {
+        ok: false,
+        statusCode: res.status,
+        latencyMs,
+        message: text || `WATI returned HTTP ${res.status}`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 0,
+        latencyMs: Date.now() - started,
+        message: err instanceof Error ? err.message : 'Unable to reach WATI API.',
+      };
+    }
   }
 
   public static async deleteManagedTemplate(template: Pick<IProviderTemplate,
@@ -177,7 +266,7 @@ export class WatiAdapter {
     const lookup = new URL(`${ENV.WATI_API_BASE_URL}/api/v2/getMessageTemplates`);
     lookup.search = new URLSearchParams({ name: templateName, pageNumber: '1', pageSize: '100' }).toString();
     const headers = { Authorization: `Bearer ${ENV.WATI_API_TOKEN}`, Accept: 'application/json' };
-    const response = await fetch(lookup, { headers, signal: AbortSignal.timeout(8000) });
+    const response = await watiFetchLogged('deleteLookup', lookup, { headers, signal: AbortSignal.timeout(8000) });
     const data = await response.json().catch(() => null) as {
       ok?: boolean;
       result?: unknown;
@@ -206,7 +295,7 @@ export class WatiAdapter {
     }
 
     const path = [wabaId, templateName, language].map(encodeURIComponent).join('/');
-    const deleted = await fetch(`${ENV.WATI_API_BASE_URL}/api/v1/whatsApp/templates/${path}`, {
+    const deleted = await watiFetchLogged('deleteTemplate', `${ENV.WATI_API_BASE_URL}/api/v1/whatsApp/templates/${path}`, {
       method: 'DELETE',
       headers,
       signal: AbortSignal.timeout(8000),
@@ -232,7 +321,7 @@ export class WatiAdapter {
 
     const origin = getWatiOrigin();
     const v3Url = `${origin}/api/ext/v3/messageTemplates?page_number=1&page_size=100`;
-    const res = await fetch(v3Url, {
+    const res = await watiFetchLogged('listTemplates', v3Url, {
       headers: {
         Authorization: `Bearer ${ENV.WATI_API_TOKEN}`,
         'Content-Type': 'application/json',
@@ -493,7 +582,7 @@ export class WatiAdapter {
     }
 
     const submitUrl = `${ENV.WATI_API_BASE_URL}/api/v1/whatsApp/templates`;
-    const response = await fetch(submitUrl, {
+    const response = await watiFetchLogged('createTemplate', submitUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${ENV.WATI_API_TOKEN}`,
@@ -566,7 +655,7 @@ export class WatiAdapter {
     ];
     for (const url of urls) {
       try {
-        const res = await fetch(url, {
+        const res = await watiFetchLogged('syncTemplateStatus', url, {
           headers: { Authorization: `Bearer ${ENV.WATI_API_TOKEN}` },
           signal: AbortSignal.timeout(5000),
         });
