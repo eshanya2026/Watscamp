@@ -3,6 +3,7 @@ import { ENV } from '../../config/env.js';
 import { CAMPAIGN_RULES, sanitizeTemplateParam } from '../../config/rules.js';
 import { ProviderTemplateModel, IProviderTemplate } from '../../models/ProviderTemplate.js';
 import { WatiApiLogModel } from '../../models/WatiApiLog.js';
+import { WahaAdapter } from './wahaAdapter.js';
 import { hasInlineFormatting, toWhatsAppText } from '../ai/messageFormatting.js';
 
 export const FIXED_TEMPLATE_CATEGORY = 'UTILITY' as const;
@@ -564,6 +565,42 @@ export class WatiAdapter {
       ).replace(/\/$/, '');
       const resolvedMediaUrl = rawMediaUrl.startsWith('/') ? `${baseOrigin}${rawMediaUrl}` : rawMediaUrl;
       if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(resolvedMediaUrl)) {
+        if (WahaAdapter.isConfigured()) {
+          const waha = await WahaAdapter.testConnection();
+          if (waha.ok) {
+            const reviewedAt = new Date();
+            await ProviderTemplateModel.findOneAndUpdate(
+              { templateName },
+              {
+                $set: {
+                  watiTemplateId: 'waha_fallback',
+                  status: 'APPROVED',
+                  category: FIXED_TEMPLATE_CATEGORY,
+                  language: 'en',
+                  headerText: input.heading || undefined,
+                  body: input.body,
+                  footer: input.footer || undefined,
+                  customParams: [{ paramName: '1', paramValue: resolvedMediaUrl }],
+                  isFixedTemplate: false,
+                  contentHash,
+                  mode: 'live',
+                  submittedAt: reviewedAt,
+                  reviewedAt,
+                },
+                $unset: { rejectionReason: '' },
+              },
+              { upsert: true, new: true }
+            );
+            return {
+              templateName,
+              status: 'APPROVED',
+              compiledText,
+              parameters: [{ name: '1', value: resolvedMediaUrl }],
+              contentHash,
+              reusedExisting: false,
+            };
+          }
+        }
         throw new Error(
           `Meta WhatsApp cannot fetch uploaded files from localhost (${resolvedMediaUrl}). For Image/PDF/Video templates in Live mode, paste a public HTTPS file URL in chat, set PUBLIC_MEDIA_ORIGIN, or run from your public domain.`
         );
@@ -582,18 +619,71 @@ export class WatiAdapter {
     }
 
     const submitUrl = `${ENV.WATI_API_BASE_URL}/api/v1/whatsApp/templates`;
-    const response = await watiFetchLogged('createTemplate', submitUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${ENV.WATI_API_TOKEN}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
+    let response: Response | null = null;
+    let networkErr: unknown = null;
+    try {
+      response = await watiFetchLogged('createTemplate', submitUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ENV.WATI_API_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      networkErr = err;
+    }
 
-    const json = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!response.ok || (json.ok === false && !json.result)) {
-      console.error('[WATI Template Submit Error]', JSON.stringify({ submitUrl, payload, status: response.status, json }));
+    const json = response ? ((await response.json().catch(() => ({}))) as Record<string, unknown>) : {};
+    const watiFailed = !response || !response.ok || (json.ok === false && !json.result);
+    const shouldFailoverToWaha =
+      watiFailed &&
+      (!response || response.status === 429 || response.status >= 500) &&
+      WahaAdapter.isConfigured();
+
+    if (shouldFailoverToWaha) {
+      const waha = await WahaAdapter.testConnection();
+      if (waha.ok) {
+        const reviewedAt = new Date();
+        await ProviderTemplateModel.findOneAndUpdate(
+          { templateName },
+          {
+            $set: {
+              watiTemplateId: 'waha_fallback',
+              status: 'APPROVED',
+              category: FIXED_TEMPLATE_CATEGORY,
+              language: 'en',
+              headerText: input.heading || undefined,
+              body: input.body,
+              footer: input.footer || undefined,
+              customParams: mediaParam ? [mediaParam] : [],
+              isFixedTemplate: false,
+              contentHash,
+              mode: 'live',
+              submittedAt: reviewedAt,
+              reviewedAt,
+            },
+            $unset: { rejectionReason: '' },
+          },
+          { upsert: true, new: true }
+        );
+        return {
+          templateName,
+          status: 'APPROVED',
+          compiledText,
+          parameters: mediaParam ? [{ name: mediaParam.paramName, value: mediaParam.paramValue }] : [],
+          contentHash,
+          reusedExisting: false,
+        };
+      }
+    }
+
+    if (networkErr) {
+      throw networkErr instanceof Error ? networkErr : new Error('Network error reaching WATI API.');
+    }
+
+    if (!response || !response.ok || (json.ok === false && !json.result)) {
+      console.error('[WATI Template Submit Error]', JSON.stringify({ submitUrl, payload, status: response?.status, json }));
       const errObj = (typeof json.error === 'object' && json.error !== null ? json.error : {}) as {
         message?: string;
         error_user_msg?: string;
@@ -604,8 +694,8 @@ export class WatiAdapter {
         errObj.message ||
         (json.message as string) ||
         (typeof json.error === 'string' ? json.error : '') ||
-        `HTTP ${response.status} from Meta WhatsApp template endpoint`;
-      throw new Error(`Meta WhatsApp template submission failed (HTTP ${response.status}): ${errDetail}`);
+        `HTTP ${response?.status ?? 0} from Meta WhatsApp template endpoint`;
+      throw new Error(`Meta WhatsApp template submission failed (HTTP ${response?.status ?? 0}): ${errDetail}`);
     }
 
     const submitted = getUtilityTemplateState({
@@ -704,6 +794,9 @@ export class WatiAdapter {
     }
 
     if (existing.status === 'DELETED') return { status: 'DELETED' };
+    if (existing.watiTemplateId === 'waha_fallback' && existing.status === 'APPROVED') {
+      return { status: 'APPROVED', reviewedAt: existing.reviewedAt || new Date() };
+    }
 
     if (this.isDemoMode()) {
       if (existing.category !== FIXED_TEMPLATE_CATEGORY) return getUtilityTemplateState(existing);

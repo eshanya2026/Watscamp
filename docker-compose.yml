@@ -30,6 +30,8 @@ services:
       CAMPAIGN_RULES_PATH: /app/shared/campaign-rules.json
     ports:
       - "4011:4010"
+    volumes:
+      - watscamp_uploads:/app/backend/uploads:ro
     depends_on:
       mongo:
         condition: service_healthy

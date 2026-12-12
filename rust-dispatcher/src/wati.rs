@@ -156,6 +156,15 @@ pub struct WatiClient {
     rules: RulesEngine,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct FallbackMessageContent {
+    pub compiled_text: String,
+    pub media_kind: Option<String>,
+    pub media_file_name: Option<String>,
+    pub media_mime_type: Option<String>,
+    pub media_url: Option<String>,
+}
+
 #[derive(Serialize)]
 struct WatiV3Param {
     name: String,
@@ -253,7 +262,24 @@ impl WatiClient {
             .flatten();
 
         if self.config.is_demo_mode() {
-            if let Some(doc) = existing {
+            if self.config.has_waha() && self.check_waha_working().await {
+            if let Some(ref doc) = existing {
+                if doc.get_str("status").unwrap_or("").eq_ignore_ascii_case("APPROVED") {
+                    return TemplateCheckResult {
+                        status: "APPROVED".to_string(),
+                        rejection_reason: None,
+                    };
+                }
+            }
+            // If WATI is rate-limited/failing on template lookup, fail over cleanly to WAHA
+            tracing::warn!(template = %template_name, "WATI template check unavailable; WAHA fail-safe session is WORKING");
+            return TemplateCheckResult {
+                status: "APPROVED".to_string(),
+                rejection_reason: None,
+            };
+        }
+
+        if let Some(doc) = existing {
                 let category = doc.get_str("category").ok();
                 if category.is_some_and(|value| !value.eq_ignore_ascii_case("UTILITY")) {
                     return utility_template_check(None, category, None);
@@ -293,9 +319,15 @@ impl WatiClient {
             };
         }
 
-        // Live mode: throttle remote template polling if synced within the last 8 seconds unless stale
+        // Live mode: if already approved via WAHA fail-safe, return APPROVED without hitting WATI
         if let Some(ref doc) = existing {
             let cached_status = doc.get_str("status").unwrap_or("PENDING").to_uppercase();
+            if cached_status == "APPROVED" && doc.get_str("watiTemplateId").ok() == Some("waha_fallback") {
+                return TemplateCheckResult {
+                    status: "APPROVED".to_string(),
+                    rejection_reason: None,
+                };
+            }
             if cached_status == "PENDING" {
                 if let Ok(updated_at) = doc.get_datetime("updatedAt") {
                     let age_ms = BsonDateTime::now().timestamp_millis() - updated_at.timestamp_millis();
@@ -364,6 +396,23 @@ impl WatiClient {
             }
         }
 
+        if self.config.has_waha() && self.check_waha_working().await {
+            if let Some(ref doc) = existing {
+                if doc.get_str("status").unwrap_or("").eq_ignore_ascii_case("APPROVED") {
+                    return TemplateCheckResult {
+                        status: "APPROVED".to_string(),
+                        rejection_reason: None,
+                    };
+                }
+            }
+            // If WATI is rate-limited/failing on template lookup, fail over cleanly to WAHA
+            tracing::warn!(template = %template_name, "WATI template check unavailable; WAHA fail-safe session is WORKING");
+            return TemplateCheckResult {
+                status: "APPROVED".to_string(),
+                rejection_reason: None,
+            };
+        }
+
         if let Some(doc) = existing {
             let category = doc.get_str("category").ok();
             if category.is_some_and(|value| !value.eq_ignore_ascii_case("UTILITY")) {
@@ -376,6 +425,178 @@ impl WatiClient {
         }
     }
 
+    async fn check_waha_working(&self) -> bool {
+        if !self.config.has_waha() {
+            return false;
+        }
+        let url = format!("{}/api/sessions", self.config.waha_api_base_url);
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .header("X-Api-Key", &self.config.waha_api_key)
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            return false;
+        };
+        if let Some(arr) = val.as_array() {
+            return arr.iter().any(|s| {
+                s.get("name").and_then(|v| v.as_str()) == Some(self.config.waha_session.as_str())
+                    && s.get("status")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|st| st.eq_ignore_ascii_case("WORKING"))
+            });
+        }
+        false
+    }
+
+    async fn send_via_waha(
+        &self,
+        phone_e164: &str,
+        local_message_id: &str,
+        fallback: &FallbackMessageContent,
+    ) -> SendOutcome {
+        let digits: String = phone_e164.chars().filter(|c| c.is_ascii_digit()).collect();
+        let chat_id = format!("{}@c.us", digits);
+        let caption = fallback.compiled_text.trim();
+
+        let (endpoint, body) = if let Some(ref media_url) = fallback.media_url {
+            let kind = fallback.media_kind.as_deref().unwrap_or("document").to_lowercase();
+            let filename = fallback
+                .media_file_name
+                .clone()
+                .unwrap_or_else(|| if kind == "image" { "attachment.jpg".to_string() } else { "attachment.pdf".to_string() });
+            let mimetype = fallback
+                .media_mime_type
+                .clone()
+                .filter(|m| !m.is_empty() && m != "application/octet-stream")
+                .unwrap_or_else(|| {
+                    if kind == "image" {
+                        if filename.to_lowercase().ends_with(".png") { "image/png".to_string() } else { "image/jpeg".to_string() }
+                    } else if kind == "video" {
+                        "video/mp4".to_string()
+                    } else {
+                        "application/pdf".to_string()
+                    }
+                });
+
+            // If file is stored locally (/api/uploads/... or localhost), read & send as base64 data
+            let mut base64_data: Option<String> = None;
+            if let Some(pos) = media_url.find("/api/uploads/") {
+                let is_local = media_url.starts_with('/')
+                    || media_url.contains("localhost")
+                    || media_url.contains("127.0.0.1");
+                if is_local {
+                    let rel = &media_url[pos + "/api/uploads/".len()..];
+                    let safe_rel = rel.trim_start_matches('/').replace("..", "");
+                    let disk_path = format!("/app/backend/uploads/{}", safe_rel);
+                    if let Ok(bytes) = std::fs::read(&disk_path) {
+                        use base64::Engine as _;
+                        base64_data = Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                    }
+                }
+            }
+
+            let file_obj = if let Some(b64) = base64_data {
+                serde_json::json!({
+                    "mimetype": mimetype,
+                    "filename": filename,
+                    "data": b64,
+                })
+            } else {
+                serde_json::json!({
+                    "mimetype": mimetype,
+                    "filename": filename,
+                    "url": media_url,
+                })
+            };
+
+            if kind == "image" {
+                (
+                    format!("{}/api/sendImage", self.config.waha_api_base_url),
+                    serde_json::json!({
+                        "session": self.config.waha_session,
+                        "chatId": chat_id,
+                        "file": file_obj,
+                        "caption": caption,
+                    }),
+                )
+            } else {
+                (
+                    format!("{}/api/sendFile", self.config.waha_api_base_url),
+                    serde_json::json!({
+                        "session": self.config.waha_session,
+                        "chatId": chat_id,
+                        "file": file_obj,
+                        "caption": caption,
+                    }),
+                )
+            }
+        } else {
+            (
+                format!("{}/api/sendText", self.config.waha_api_base_url),
+                serde_json::json!({
+                    "session": self.config.waha_session,
+                    "chatId": chat_id,
+                    "text": if caption.is_empty() { "Hospital notification" } else { caption },
+                }),
+            )
+        };
+
+        let resp = match self
+            .http
+            .post(&endpoint)
+            .header("X-Api-Key", &self.config.waha_api_key)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return SendOutcome::TransientFailure {
+                    code: "WAHA_NETWORK_ERROR".to_string(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        let status = resp.status();
+        let json_val: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        if status.is_success() {
+            let msg_id = json_val
+                .get("id")
+                .or_else(|| json_val.get("key").and_then(|k| k.get("id")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("waha_{}", local_message_id));
+            tracing::info!(
+                local_message_id = %local_message_id,
+                recipient = %redact_phone(phone_e164),
+                provider_message_id = %msg_id,
+                "Message accepted via WAHA fail-safe"
+            );
+            return SendOutcome::Accepted {
+                provider_message_id: msg_id,
+            };
+        }
+
+        SendOutcome::TransientFailure {
+            code: format!("WAHA_HTTP_{}", status.as_u16()),
+            message: json_val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("WAHA gateway error")
+                .to_string(),
+        }
+    }
+
     pub async fn send_template_message(
         &self,
         phone_e164: &str,
@@ -383,6 +604,7 @@ impl WatiClient {
         broadcast_name: &str,
         local_message_id: &str,
         params: Vec<(String, String)>,
+        fallback: Option<&FallbackMessageContent>,
     ) -> SendOutcome {
         let digits: String = phone_e164.chars().filter(|c| c.is_ascii_digit()).collect();
 
@@ -442,9 +664,21 @@ impl WatiClient {
             Ok(r) => r,
             Err(err) => {
                 if err.is_timeout() {
+                    if let Some(fb) = fallback {
+                        if self.config.has_waha() {
+                            tracing::warn!(local_message_id = %local_message_id, "WATI timed out; failing over to WAHA");
+                            return self.send_via_waha(phone_e164, local_message_id, fb).await;
+                        }
+                    }
                     return SendOutcome::UncertainTimeout {
                         reason: "WhatsApp gateway HTTP request timed out; acceptance uncertain".to_string(),
                     };
+                }
+                if let Some(fb) = fallback {
+                    if self.config.has_waha() {
+                        tracing::warn!(local_message_id = %local_message_id, error = %err, "WATI network error; failing over to WAHA");
+                        return self.send_via_waha(phone_e164, local_message_id, fb).await;
+                    }
                 }
                 return SendOutcome::TransientFailure {
                     code: "NETWORK_ERROR".to_string(),
@@ -505,6 +739,21 @@ impl WatiClient {
                         })
                         .unwrap_or_else(|| json_val.to_string())
                 };
+                let raw_lower = raw_err.to_lowercase();
+                if !item_invalid_wa
+                    && (raw_lower.contains("template") || raw_lower.contains("not found") || raw_lower.contains("limit"))
+                {
+                    if let Some(fb) = fallback {
+                        if self.config.has_waha() {
+                            tracing::warn!(
+                                local_message_id = %local_message_id,
+                                error = %raw_err,
+                                "WATI template rejected/missing; failing over to WAHA"
+                            );
+                            return self.send_via_waha(phone_e164, local_message_id, fb).await;
+                        }
+                    }
+                }
                 let (_cat, clean_msg) = humanize_failure_reason(
                     if item_invalid_wa { "131026" } else { "GATEWAY_REJECTED" },
                     &raw_err,
@@ -548,6 +797,17 @@ impl WatiClient {
         }
 
         if status.as_u16() == 429 || status.is_server_error() {
+            if let Some(fb) = fallback {
+                if self.config.has_waha() {
+                    tracing::warn!(
+                        local_message_id = %local_message_id,
+                        status = status.as_u16(),
+                        "WATI returned {}; failing over to WAHA",
+                        status.as_u16()
+                    );
+                    return self.send_via_waha(phone_e164, local_message_id, fb).await;
+                }
+            }
             return SendOutcome::TransientFailure {
                 code: format!("HTTP_{}", status.as_u16()),
                 message: format!("WhatsApp gateway temporary error HTTP {}", status.as_u16()),

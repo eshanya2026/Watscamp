@@ -11,6 +11,9 @@ pub struct AppConfig {
     pub wati_api_token: String,
     pub wati_channel_number: String,
     pub wati_webhook_secret: String,
+    pub waha_api_base_url: String,
+    pub waha_api_key: String,
+    pub waha_session: String,
     pub rules_path: PathBuf,
 }
 
@@ -41,12 +44,22 @@ impl AppConfig {
             wati_api_token: env::var("WATI_API_TOKEN").unwrap_or_default(),
             wati_channel_number: env::var("WATI_CHANNEL_NUMBER").unwrap_or_default(),
             wati_webhook_secret: env::var("WATI_WEBHOOK_SECRET").unwrap_or_default(),
+            waha_api_base_url: env::var("WAHA_API_BASE_URL")
+                .unwrap_or_else(|_| "http://179.67.196.81:2007".to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            waha_api_key: env::var("WAHA_API_KEY").unwrap_or_default(),
+            waha_session: env::var("WAHA_SESSION").unwrap_or_else(|_| "tenant_mapims".to_string()),
             rules_path,
         }
     }
 
     pub fn is_demo_mode(&self) -> bool {
         self.wati_mode != "live"
+    }
+
+    pub fn has_waha(&self) -> bool {
+        !self.waha_api_base_url.is_empty() && !self.waha_api_key.is_empty()
     }
 }
 

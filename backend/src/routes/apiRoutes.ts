@@ -16,6 +16,7 @@ import { CampaignRunModel } from '../models/CampaignRun.js';
 import { RunRecipientModel } from '../models/RunRecipient.js';
 import { ProviderTemplateModel } from '../models/ProviderTemplate.js';
 import { WatiApiLogModel } from '../models/WatiApiLog.js';
+import { ShortLinkModel } from '../models/ShortLink.js';
 import { InboundReplyModel } from '../models/InboundReply.js';
 import { AuditLogModel } from '../models/AuditLog.js';
 import { UserActivityModel } from '../models/UserActivity.js';
@@ -40,6 +41,7 @@ import {
   translateTamilToEnglishRecipientCommand,
 } from '../services/ai/recipientAssistantService.js';
 import { compileMessageText, WatiAdapter } from '../services/wati/watiAdapter.js';
+import { WahaAdapter } from '../services/wati/wahaAdapter.js';
 import { getDashboardAndReportAnalytics, getLiveMonitorRuns } from '../services/reporting/reportingService.js';
 import { isCreatorRanking, questionPeriod } from '../services/reporting/operationalPlan.js';
 import { operationalReport } from '../services/reporting/operationalReport.js';
@@ -131,6 +133,94 @@ function resolvePublicRequestOrigin(req?: Request): string | undefined {
   if (hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '0.0.0.0') return undefined;
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
   return `${proto}://${rawHost}`;
+}
+
+async function resolveUrlWarningInDraft(
+  draft: ICampaignDraft,
+  decision: 'keep' | 'adjust' | 'shorten',
+  origin: string,
+  user: { userId: string; name: string; email: string; role: string }
+): Promise<void> {
+  const warning = draft.pendingUrlWarning;
+  const resolvedState = decision === 'adjust' ? 'adjusted' : decision === 'shorten' ? 'shortened' : 'kept';
+
+  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
+    if (draft.chatMessages[i].urlWarningOffer && !draft.chatMessages[i].urlWarningOffer!.resolved) {
+      draft.chatMessages[i].urlWarningOffer!.resolved = resolvedState;
+      break;
+    }
+  }
+
+  if (decision === 'adjust' && warning?.adjustedSuggestion?.body) {
+    draft.body = warning.adjustedSuggestion.body;
+    draft.pendingUrlWarning = null;
+    draft.canonicalRevision += 1;
+    draft.step = 'preview';
+    draft.awaitingConfirmation = true;
+    clearDraftTemplateApproval(draft);
+    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery', user);
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'Done — I adjusted your message to 100% Meta Utility-safe wording without external marketing links so Meta won’t block delivery. Ready to proceed?',
+      createdAt: new Date().toISOString(),
+    });
+  } else if (decision === 'shorten' && warning?.urls?.length) {
+    const cleanOrigin = origin.replace(/\/+$/, '');
+    const createdLinks: Array<{ targetUrl: string; shortUrl: string }> = [];
+    for (const rawUrl of warning.urls) {
+      const targetUrl = String(rawUrl || '').trim();
+      if (!/^https?:\/\//i.test(targetUrl)) continue;
+      let existing = await ShortLinkModel.findOne({ campaignId: draft.campaignId, targetUrl });
+      if (!existing) {
+        const shortCode = crypto.randomBytes(4).toString('base64url').replace(/[^a-zA-Z0-9]/g, '').slice(0, 6) || crypto.randomUUID().slice(0, 6);
+        existing = await ShortLinkModel.create({
+          shortCode,
+          targetUrl,
+          campaignId: draft.campaignId,
+          draftId: draft.draftId,
+          createdBy: { userId: user.userId, name: user.name, email: user.email },
+        });
+        recordAuditLog({
+          user,
+          category: 'campaign',
+          action: 'SHORTLINK_CREATED',
+          resourceType: 'shortlink',
+          resourceId: existing.shortCode,
+          details: `Created shortlink /s/${existing.shortCode} for ${targetUrl}`,
+        });
+      }
+      const shortUrl = `${cleanOrigin}/s/${existing.shortCode}`;
+      createdLinks.push({ targetUrl, shortUrl });
+      if (draft.heading) draft.heading = draft.heading.split(targetUrl).join(shortUrl);
+      if (draft.body) draft.body = draft.body.split(targetUrl).join(shortUrl);
+      if (draft.footer) draft.footer = draft.footer.split(targetUrl).join(shortUrl);
+    }
+    draft.pendingUrlWarning = null;
+    draft.canonicalRevision += 1;
+    draft.step = 'preview';
+    draft.awaitingConfirmation = true;
+    clearDraftTemplateApproval(draft);
+    recordDraftVersion(draft, 'ai_edit', 'Shortened campaign URL with click tracking', user);
+    const summaryList = createdLinks.map((l) => l.shortUrl).join(', ');
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: createdLinks.length
+        ? `Done — replaced with tracked shortlink (${summaryList}). Clicks will be tracked automatically in Reports. Ready to proceed?`
+        : 'Understood — keeping the URL/link in your template. Say "proceed" or click Continue whenever you are ready.',
+      createdAt: new Date().toISOString(),
+    });
+  } else {
+    draft.pendingUrlWarning = null;
+    draft.awaitingConfirmation = true;
+    draft.chatMessages.push({
+      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: 'Understood — keeping the URL/link in your template. Say "proceed" or click Continue whenever you are ready.',
+      createdAt: new Date().toISOString(),
+    });
+  }
 }
 
 async function syncOrSubmitDraftTemplate(draft: ICampaignDraft, publicOrigin?: string): Promise<void> {
@@ -2296,13 +2386,47 @@ router.post('/drafts/:draftId/upload-media', authenticate, async (req: AuthReque
   if (url && typeof url === 'string' && url.trim()) {
     source = 'url';
     finalUrl = url.trim();
-    const fetched = await fetch(finalUrl, { signal: AbortSignal.timeout(15_000) });
+    try {
+      const parsedUrl = new URL(finalUrl);
+      if (/google\./i.test(parsedUrl.hostname) && parsedUrl.pathname.includes('imgres')) {
+        const directImg = parsedUrl.searchParams.get('imgurl');
+        if (directImg && /^https?:\/\//i.test(directImg)) {
+          finalUrl = directImg;
+        }
+      }
+    } catch {
+      res.status(400).json({ success: false, message: 'Please enter a valid http/https file URL.' });
+      return;
+    }
+
+    let fetched: globalThis.Response;
+    try {
+      fetched = await fetch(finalUrl, { signal: AbortSignal.timeout(10_000) });
+    } catch (err) {
+      res.status(400).json({
+        success: false,
+        message: err instanceof Error ? `Unable to download online file: ${err.message}` : 'Unable to download online file.',
+      });
+      return;
+    }
     if (!fetched.ok) {
-      res.status(400).json({ success: false, message: `Unable to fetch online file (${fetched.status}).` });
+      res.status(400).json({ success: false, message: `Unable to fetch online file (HTTP ${fetched.status}).` });
+      return;
+    }
+    const contentType = (fetched.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (contentType === 'text/html' || contentType === 'application/xhtml+xml') {
+      res.status(400).json({
+        success: false,
+        message: 'This URL points to a webpage (HTML), not a direct PDF, image, or video file. Please paste the direct file URL or upload from your computer.',
+      });
       return;
     }
     buf = Buffer.from(await fetched.arrayBuffer());
-    resolvedMime = resolvedMime || fetched.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+    if (buf.length === 0 || buf.length > 18 * 1024 * 1024) {
+      res.status(400).json({ success: false, message: 'Online file must be between 1 byte and 18 MB.' });
+      return;
+    }
+    resolvedMime = resolvedMime || contentType || 'application/octet-stream';
     if (!fileName) {
       try {
         resolvedName = decodeURIComponent(new URL(finalUrl).pathname.split('/').pop() || 'online-file');
@@ -2508,40 +2632,9 @@ router.post('/drafts/:draftId/resolve-url-warning', authenticate, async (req: Au
     return;
   }
 
-  const { decision } = req.body as { decision?: 'keep' | 'adjust' };
-  const warning = draft.pendingUrlWarning;
-
-  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
-    if (draft.chatMessages[i].urlWarningOffer && !draft.chatMessages[i].urlWarningOffer!.resolved) {
-      draft.chatMessages[i].urlWarningOffer!.resolved = decision === 'adjust' ? 'adjusted' : 'kept';
-      break;
-    }
-  }
-
-  if (decision === 'adjust' && warning?.adjustedSuggestion?.body) {
-    draft.body = warning.adjustedSuggestion.body;
-    draft.pendingUrlWarning = null;
-    draft.canonicalRevision += 1;
-    draft.step = 'preview';
-    draft.awaitingConfirmation = true;
-    clearDraftTemplateApproval(draft);
-    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery', req.user!);
-    draft.chatMessages.push({
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
-      role: 'assistant',
-      content: 'Done — I adjusted your message to 100% Meta Utility-safe wording without external marketing links so Meta won’t block delivery. Ready to proceed?',
-      createdAt: new Date().toISOString(),
-    });
-  } else {
-    draft.pendingUrlWarning = null;
-    draft.awaitingConfirmation = true;
-    draft.chatMessages.push({
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
-      role: 'assistant',
-      content: 'Understood — keeping the URL/link in your template. Say "proceed" or click Continue whenever you are ready.',
-      createdAt: new Date().toISOString(),
-    });
-  }
+  const { decision } = req.body as { decision?: 'keep' | 'adjust' | 'shorten' };
+  const origin = resolvePublicRequestOrigin(req) || ENV.PUBLIC_MEDIA_ORIGIN || ENV.FRONTEND_ORIGIN || 'http://localhost:1006';
+  await resolveUrlWarningInDraft(draft, decision || 'keep', origin, req.user!);
 
   draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
   await draft.save();
@@ -2904,13 +2997,47 @@ router.post('/drafts/:draftId/upload-media', authenticate, async (req: AuthReque
   if (url && typeof url === 'string' && url.trim()) {
     source = 'url';
     finalUrl = url.trim();
-    const fetched = await fetch(finalUrl, { signal: AbortSignal.timeout(15_000) });
+    try {
+      const parsedUrl = new URL(finalUrl);
+      if (/google\./i.test(parsedUrl.hostname) && parsedUrl.pathname.includes('imgres')) {
+        const directImg = parsedUrl.searchParams.get('imgurl');
+        if (directImg && /^https?:\/\//i.test(directImg)) {
+          finalUrl = directImg;
+        }
+      }
+    } catch {
+      res.status(400).json({ success: false, message: 'Please enter a valid http/https file URL.' });
+      return;
+    }
+
+    let fetched: globalThis.Response;
+    try {
+      fetched = await fetch(finalUrl, { signal: AbortSignal.timeout(10_000) });
+    } catch (err) {
+      res.status(400).json({
+        success: false,
+        message: err instanceof Error ? `Unable to download online file: ${err.message}` : 'Unable to download online file.',
+      });
+      return;
+    }
     if (!fetched.ok) {
-      res.status(400).json({ success: false, message: `Unable to fetch online file (${fetched.status}).` });
+      res.status(400).json({ success: false, message: `Unable to fetch online file (HTTP ${fetched.status}).` });
+      return;
+    }
+    const contentType = (fetched.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (contentType === 'text/html' || contentType === 'application/xhtml+xml') {
+      res.status(400).json({
+        success: false,
+        message: 'This URL points to a webpage (HTML), not a direct PDF, image, or video file. Please paste the direct file URL or upload from your computer.',
+      });
       return;
     }
     buf = Buffer.from(await fetched.arrayBuffer());
-    resolvedMime = resolvedMime || fetched.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+    if (buf.length === 0 || buf.length > 18 * 1024 * 1024) {
+      res.status(400).json({ success: false, message: 'Online file must be between 1 byte and 18 MB.' });
+      return;
+    }
+    resolvedMime = resolvedMime || contentType || 'application/octet-stream';
     if (!fileName) {
       try {
         resolvedName = decodeURIComponent(new URL(finalUrl).pathname.split('/').pop() || 'online-file');
@@ -3116,40 +3243,9 @@ router.post('/drafts/:draftId/resolve-url-warning', authenticate, async (req: Au
     return;
   }
 
-  const { decision } = req.body as { decision?: 'keep' | 'adjust' };
-  const warning = draft.pendingUrlWarning;
-
-  for (let i = draft.chatMessages.length - 1; i >= 0; i -= 1) {
-    if (draft.chatMessages[i].urlWarningOffer && !draft.chatMessages[i].urlWarningOffer!.resolved) {
-      draft.chatMessages[i].urlWarningOffer!.resolved = decision === 'adjust' ? 'adjusted' : 'kept';
-      break;
-    }
-  }
-
-  if (decision === 'adjust' && warning?.adjustedSuggestion?.body) {
-    draft.body = warning.adjustedSuggestion.body;
-    draft.pendingUrlWarning = null;
-    draft.canonicalRevision += 1;
-    draft.step = 'preview';
-    draft.awaitingConfirmation = true;
-    clearDraftTemplateApproval(draft);
-    recordDraftVersion(draft, 'ai_edit', 'Adjusted for 100% Meta Utility delivery', req.user!);
-    draft.chatMessages.push({
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
-      role: 'assistant',
-      content: 'Done — I adjusted your message to 100% Meta Utility-safe wording without external marketing links so Meta won’t block delivery. Ready to proceed?',
-      createdAt: new Date().toISOString(),
-    });
-  } else {
-    draft.pendingUrlWarning = null;
-    draft.awaitingConfirmation = true;
-    draft.chatMessages.push({
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
-      role: 'assistant',
-      content: 'Understood — keeping the URL/link in your template. Say "proceed" or click Continue whenever you are ready.',
-      createdAt: new Date().toISOString(),
-    });
-  }
+  const { decision } = req.body as { decision?: 'keep' | 'adjust' | 'shorten' };
+  const origin = resolvePublicRequestOrigin(req) || ENV.PUBLIC_MEDIA_ORIGIN || ENV.FRONTEND_ORIGIN || 'http://localhost:1006';
+  await resolveUrlWarningInDraft(draft, decision || 'keep', origin, req.user!);
 
   draft.updatedBy = { userId: req.user!.userId, name: req.user!.name, email: req.user!.email };
   await draft.save();
@@ -3450,6 +3546,7 @@ router.post('/runs', authenticate, async (req: AuthRequest, res: Response) => {
       lockedBodySuffix: draft.lockedBodySuffix,
       lockedFooter: draft.lockedFooter,
       parameters: templateResolution.parameters,
+      mediaAttachment: draft.mediaAttachment || null,
       compiledText: templateResolution.compiledText,
       contentHash: templateResolution.contentHash,
       createdBy: {
@@ -3621,7 +3718,7 @@ router.get('/reports', authenticate, async (req: AuthRequest, res: Response) => 
     const requestedCampaignId = req.query.campaignId ? String(req.query.campaignId).trim() : undefined;
     const granularity = req.query.granularity === 'month' ? 'month' : 'day';
 
-    const [analytics, departmentsList, campaignsList] = await Promise.all([
+    const [analytics, departmentsList, campaignsList, shortLinksList] = await Promise.all([
       getDashboardAndReportAnalytics({
         range,
         from,
@@ -3635,11 +3732,20 @@ router.get('/reports', authenticate, async (req: AuthRequest, res: Response) => 
         .sort({ updatedAt: -1 })
         .select('campaignId title')
         .lean(),
+      ShortLinkModel.find(requestedCampaignId ? { campaignId: requestedCampaignId } : {})
+        .select('shortCode targetUrl campaignId clickCount lastClickedAt')
+        .lean(),
     ]);
+
+    const totalShortLinkClicks = shortLinksList.reduce((sum, s) => sum + (s.clickCount || 0), 0);
 
     res.json({
       success: true,
       ...analytics,
+      shortLinks: {
+        count: shortLinksList.length,
+        totalClicks: totalShortLinkClicks,
+      },
       filters: {
         campaigns: campaignsList.map((c) => ({ campaignId: c.campaignId, title: c.title })),
         departments: departmentsList.sort(),
@@ -4125,6 +4231,27 @@ router.post('/webhooks/wati', async (req: Request, res: Response) => {
   }
 });
 
+router.post('/webhooks/waha', async (req: Request, res: Response) => {
+  try {
+    const secretHeader = req.headers['x-webhook-secret'] || '';
+    const upstream = await fetch(`${ENV.RUST_DISPATCHER_URL}/webhooks/waha`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(secretHeader ? { 'x-webhook-secret': String(secretHeader) } : {}),
+      },
+      body: JSON.stringify(req.body),
+    });
+    const text = await upstream.text();
+    res.status(upstream.status).type('application/json').send(text);
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Rust webhook service unavailable.',
+    });
+  }
+});
+
 // 10. Explicit Demo Mode Test Endpoints (Strictly disabled when WATI_MODE=live)
 router.post('/demo/templates/:templateName/review', authenticate, async (req: AuthRequest, res: Response) => {
   if (!WatiAdapter.isDemoMode()) {
@@ -4396,8 +4523,31 @@ router.get('/settings/wati', authenticate, async (req: AuthRequest, res: Respons
         pendingTemplates,
         totalDispatchedRecipients,
       },
+      waha: {
+        configured: WahaAdapter.isConfigured(),
+        baseUrl: ENV.WAHA_API_BASE_URL,
+        session: ENV.WAHA_SESSION,
+        webhookPath: '/api/webhooks/waha',
+      },
     },
   });
+});
+
+router.post('/settings/waha/test', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user || req.user.role !== 'Super Admin') {
+    res.status(403).json({ success: false, message: 'Only Super Admin can test WAHA connection.' });
+    return;
+  }
+  const result = await WahaAdapter.testConnection();
+  recordAuditLog({
+    user: req.user,
+    category: 'system',
+    action: 'WAHA_CONNECTION_TEST',
+    resourceType: 'waha',
+    resourceId: ENV.WAHA_SESSION,
+    details: `${result.ok ? 'Success' : 'Failed'} (${result.statusCode}): ${result.message}`,
+  });
+  res.json({ success: true, ...result });
 });
 
 router.post('/settings/wati/test', authenticate, async (req: AuthRequest, res: Response) => {

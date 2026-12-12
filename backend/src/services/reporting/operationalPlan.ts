@@ -54,6 +54,9 @@ export function operationalIntent(question: string): OperationalIntent | undefin
   if (/repl|respond/.test(q) && /\b(who|names?|people|employees|staff|users|recipients)\b/.test(q)) return 'reply_people';
   if (/\b(read|seen|saw|opened|viewed)\b/.test(q) && !/repl|respond|fail/.test(q) &&
     /\b(who|whom|which|names?|people|persons?|employees?|staff|users?|recipients?|members?)\b/.test(q)) return 'read_people';
+  if (/\b(to\s+whom|whom)\b/.test(q) && /\b(send|sent|deliver|delivered|receiv|reciev)\b/.test(q)) {
+    return 'recipient_departments';
+  }
   if (/campaign/.test(q) && !/messages?|fail|read|deliver|repl/.test(q) && /launched|sent|dispatch/.test(q)) return 'launched_campaigns';
   if (/campaign|messages?/.test(q) && /sent|send|read|seen|opened|fail|deliver|repl|respond/.test(q)) return 'campaign_delivery';
   if (/campaign/.test(q) && /list|which|how many|count|total|show|yesterday|today|month|week/.test(q)) return 'campaign_list';

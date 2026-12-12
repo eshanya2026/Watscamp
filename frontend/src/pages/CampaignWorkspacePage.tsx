@@ -832,7 +832,7 @@ export function CampaignWorkspacePage() {
     }
   }
 
-  async function handleResolveUrlWarning(decision: 'keep' | 'adjust') {
+  async function handleResolveUrlWarning(decision: 'keep' | 'adjust' | 'shorten') {
     if (!draft || aiPending) return;
     setAiPending(true);
     try {
@@ -1975,6 +1975,14 @@ export function CampaignWorkspacePage() {
                     <button
                       type="button"
                       disabled={aiPending}
+                      onClick={() => void handleResolveUrlWarning('shorten')}
+                      className="btn-secondary h-8 px-3 text-[12.5px] border-[#A6CBC4] text-[#074742] hover:bg-[#E2F0ED]"
+                    >
+                      Shorten link
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiPending}
                       onClick={() => void handleResolveUrlWarning('keep')}
                       className="btn-secondary h-8 px-3 text-[12.5px]"
                     >
@@ -2421,7 +2429,7 @@ export function CampaignWorkspacePage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-6 items-stretch">
           <div id="ws-panel-chat" className={mobileTab === 'preview' ? 'hidden lg:block' : 'block'}>
-            {chatPanel(`h-[calc(100dvh-226px)] min-h-[320px] ${workspaceHeight}`)}
+            {chatPanel(`h-[calc(100dvh-210px)] lg:h-[calc(100dvh-226px)] min-h-[320px] ${workspaceHeight}`)}
           </div>
 
           <div
@@ -2431,7 +2439,7 @@ export function CampaignWorkspacePage() {
             <PreviewStage
               message={message}
               sheenKey={draft.draftId}
-              className={`w-full h-[calc(100dvh-226px)] min-h-[560px] ${workspaceHeight}`}
+              className={`w-full h-auto lg:h-[calc(100dvh-226px)] min-h-[460px] lg:min-h-[560px] ${workspaceHeight}`}
               replacePhone={
                 editing ? (
                   <div className="w-full max-h-full overflow-y-auto flex justify-center py-1">

@@ -6,6 +6,7 @@ description = "Asynchronous WATI sending and webhook-processing service for MAPI
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 bson = { version = "2", features = ["chrono-0_4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"

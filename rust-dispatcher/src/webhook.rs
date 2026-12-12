@@ -365,3 +365,80 @@ async fn process_inbound_reply(
     )
     .await;
 }
+
+pub async fn handle_waha_webhook(
+    State(ctx): State<WorkerContext>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !verify_webhook_secret(&headers, &body, &ctx.config.wati_webhook_secret) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "success": false, "message": "Invalid webhook signature" })),
+        );
+    }
+
+    let root: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "success": false, "message": "Malformed JSON payload" })),
+            );
+        }
+    };
+
+    let event = root.get("event").and_then(|v| v.as_str()).unwrap_or("");
+    let payload = root.get("payload").cloned().unwrap_or(Value::Null);
+    let msg_id = payload.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let occurred_at = parse_event_timestamp(&payload);
+
+    if event == "message" && payload.get("fromMe").and_then(|v| v.as_bool()) != Some(true) {
+        let from_raw = payload.get("from").and_then(|v| v.as_str()).unwrap_or("");
+        let digits: String = from_raw.split('@').next().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).collect();
+        let text = payload.get("body").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if !digits.is_empty() && !text.is_empty() {
+            if ctx.rules.is_opt_out_keyword(&text) {
+                let e164 = format!("+{}", digits);
+                let _ = ctx
+                    .db
+                    .collection::<Document>("employees")
+                    .update_many(
+                        doc! { "normalizedPhone": &e164 },
+                        doc! { "$set": { "consentStatus": "Opted-Out", "updatedAt": BsonDateTime::now() } },
+                    )
+                    .await;
+            }
+            let pid = msg_id.unwrap_or_else(|| format!("waha_in_{}", uuid::Uuid::new_v4()));
+            crate::replies::store_inbound_reply(
+                &ctx.db,
+                crate::replies::InboundReply {
+                    provider_message_id: &pid,
+                    phone: &digits,
+                    text: &text,
+                    reply_context_id: None,
+                    sender_name: "",
+                    occurred_at,
+                },
+            )
+            .await;
+        }
+    } else if event == "message.ack" {
+        let ack_name = payload
+            .get("ackName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_uppercase();
+        let mapped_event = match ack_name.as_str() {
+            "SERVER" => Some("templateMessageSent"),
+            "DEVICE" => Some("sentMessageDELIVERED"),
+            "READ" | "PLAYED" => Some("sentMessageREAD"),
+            _ => None,
+        };
+        if let (Some(ev_type), Some(pid)) = (mapped_event, msg_id) {
+            process_delivery_status(&ctx, ev_type, &payload, None, Some(pid), occurred_at).await;
+        }
+    }
+
+    (StatusCode::OK, Json(json!({ "success": true, "provider": "waha" })))
+}

@@ -8,7 +8,7 @@ mod worker;
 use crate::config::AppConfig;
 use crate::rules::RulesEngine;
 use crate::wati::WatiClient;
-use crate::webhook::handle_wati_webhook;
+use crate::webhook::{handle_waha_webhook, handle_wati_webhook};
 use crate::worker::{run_scheduler_loop, WorkerContext};
 use axum::extract::State;
 use axum::response::IntoResponse;
@@ -69,6 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/health", get(health))
         .route("/internal/dispatch/wake", post(wake_scheduler))
         .route("/webhooks/wati", post(handle_wati_webhook))
+        .route("/webhooks/waha", post(handle_waha_webhook))
         .with_state(ctx);
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;

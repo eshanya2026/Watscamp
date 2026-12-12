@@ -154,26 +154,34 @@ Output valid JSON only: {"summary": string, "isRelated": boolean, "relevanceNote
         });
       }
 
-      for (const model of ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']) {
+      const deadlineAt = Date.now() + 8_500;
+      for (const model of ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite']) {
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs < 1_000) break;
         try {
-          const interaction = await ai.interactions.create({
-            model,
-            input: inputParts as unknown as string,
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
-                type: 'object',
-                properties: {
-                  summary: { type: 'string' },
-                  isRelated: { type: 'boolean' },
-                  relevanceNote: { type: 'string' },
+          const interaction = await Promise.race([
+            ai.interactions.create({
+              model,
+              input: inputParts as unknown as string,
+              store: false,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                  type: 'object',
+                  properties: {
+                    summary: { type: 'string' },
+                    isRelated: { type: 'boolean' },
+                    relevanceNote: { type: 'string' },
+                  },
+                  required: ['summary', 'isRelated', 'relevanceNote'],
                 },
-                required: ['summary', 'isRelated', 'relevanceNote'],
               },
-            },
-          });
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Media analysis timeout')), Math.min(remainingMs, 5_000))
+            ),
+          ]);
           const textOut = interaction.output_text?.trim();
           if (textOut) {
             const parsed = JSON.parse(textOut) as {

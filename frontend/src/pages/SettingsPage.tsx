@@ -57,6 +57,12 @@ interface WatiSettingsInfo {
     pendingTemplates: number;
     totalDispatchedRecipients: number;
   };
+  waha?: {
+    configured: boolean;
+    baseUrl: string;
+    session: string;
+    webhookPath: string;
+  };
 }
 
 const ROLES: Array<'Super Admin' | 'HR' | 'MS' | 'MD'> = ['Super Admin', 'HR', 'MS', 'MD'];
@@ -93,6 +99,8 @@ export function SettingsPage() {
   const [watiLoading, setWatiLoading] = useState(false);
   const [watiTesting, setWatiTesting] = useState(false);
   const [watiTestResult, setWatiTestResult] = useState<{ ok: boolean; statusCode: number; message: string } | null>(null);
+  const [wahaTesting, setWahaTesting] = useState(false);
+  const [wahaTestResult, setWahaTestResult] = useState<{ ok: boolean; statusCode: number; message: string } | null>(null);
 
   const loadUsers = useCallback(async () => {
     if (!isSuperAdmin) return;
@@ -142,6 +150,26 @@ export function SettingsPage() {
       });
     } finally {
       setWatiTesting(false);
+    }
+  }
+
+  async function handleTestWaha() {
+    setWahaTesting(true);
+    setWahaTestResult(null);
+    try {
+      const res = await apiFetch<{ success: boolean; ok: boolean; statusCode: number; message: string }>('/settings/waha/test', {
+        method: 'POST',
+      });
+      setWahaTestResult({ ok: res.ok, statusCode: res.statusCode, message: res.message });
+      await loadWatiInfo();
+    } catch (err) {
+      setWahaTestResult({
+        ok: false,
+        statusCode: 0,
+        message: err instanceof Error ? err.message : 'WAHA connection test failed.',
+      });
+    } finally {
+      setWahaTesting(false);
     }
   }
 
@@ -792,6 +820,54 @@ export function SettingsPage() {
                   </tbody>
                 </table>
               </div>
+
+              {watiInfo.waha && (
+                <div className="rounded-xl border border-[#DCE3DD] bg-[#F7FAF9] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-[14px] font-semibold text-[#18251F]">WAHA Fail-Safe Gateway</h3>
+                        <span
+                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                            watiInfo.waha.configured
+                              ? 'bg-[#DCFCE7] text-[#166534]'
+                              : 'bg-[#FEF3C7] text-[#92400E]'
+                          }`}
+                        >
+                          {watiInfo.waha.configured ? 'Configured' : 'API Key Missing'}
+                        </span>
+                      </div>
+                      <p className="text-[12.5px] text-[#526663] mt-0.5">
+                        Automatically takes over if WATI hits 429 rate limits or fails. Session:{' '}
+                        <span className="font-mono text-[#18251F]">{watiInfo.waha.session}</span> · Webhook:{' '}
+                        <span className="font-mono text-[#18251F]">{watiInfo.waha.webhookPath}</span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleTestWaha()}
+                      disabled={wahaTesting}
+                      className="btn-secondary h-8 px-3 text-[12.5px] inline-flex items-center gap-1.5 disabled:opacity-60"
+                    >
+                      <Activity className="w-3.5 h-3.5" />
+                      {wahaTesting ? 'Testing WAHA…' : 'Test WAHA'}
+                    </button>
+                  </div>
+                  {wahaTestResult && (
+                    <div
+                      role="status"
+                      className={`rounded-xl border px-3 py-2 text-[12.5px] flex items-center justify-between gap-2 ${
+                        wahaTestResult.ok
+                          ? 'border-[#A6CBC4] bg-[#E2F0ED] text-[#074742]'
+                          : 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
+                      }`}
+                    >
+                      <span>{wahaTestResult.message}</span>
+                      <span className="text-[11px] font-semibold uppercase">HTTP {wahaTestResult.statusCode || 'ERR'}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
         </section>

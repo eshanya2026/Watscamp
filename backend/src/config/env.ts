@@ -22,6 +22,9 @@ export const ENV = {
   WATI_API_TOKEN: process.env.WATI_API_TOKEN || '',
   WATI_CHANNEL_NUMBER: process.env.WATI_CHANNEL_NUMBER || '',
   WATI_WEBHOOK_SECRET: process.env.WATI_WEBHOOK_SECRET || '',
+  WAHA_API_BASE_URL: (process.env.WAHA_API_BASE_URL || 'http://179.67.196.81:2007').replace(/\/+$/, ''),
+  WAHA_API_KEY: process.env.WAHA_API_KEY || '',
+  WAHA_SESSION: process.env.WAHA_SESSION || 'tenant_mapims',
   RUST_DISPATCHER_URL: (process.env.RUST_DISPATCHER_URL || 'http://127.0.0.1:4010').replace(/\/+$/, ''),
   // Voice Input (Groq Whisper + Gemini) & Swappable TTS (Sarvam Bulbul v3 primary, Gemini/Verba fallback)
   VOICE_TTS_PROVIDER: (['sarvam', 'verba', 'gemini'].includes((process.env.VOICE_TTS_PROVIDER || 'sarvam').toLowerCase())

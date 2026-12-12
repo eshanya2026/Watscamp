@@ -8,6 +8,7 @@ import { ENV } from './config/env.js';
 import { connectDatabase } from './config/db.js';
 import apiRoutes from './routes/apiRoutes.js';
 import { UserModel } from './models/User.js';
+import { ShortLinkModel } from './models/ShortLink.js';
 import { runSeed, syncStaffCredentials } from './scripts/seed.js';
 
 export function createApp() {
@@ -28,6 +29,24 @@ export function createApp() {
   const uploadsDir = path.resolve(process.cwd(), 'uploads');
   fs.mkdirSync(path.join(uploadsDir, 'campaigns'), { recursive: true });
   app.use('/api/uploads', express.static(uploadsDir));
+
+  app.get('/s/:code', async (req: express.Request, res: express.Response) => {
+    const code = String(req.params.code || '').trim();
+    if (!code) {
+      res.status(404).send('Shortlink not found.');
+      return;
+    }
+    const link = await ShortLinkModel.findOneAndUpdate(
+      { shortCode: code },
+      { $inc: { clickCount: 1 }, $set: { lastClickedAt: new Date() } },
+      { new: true }
+    ).lean();
+    if (!link || !/^https?:\/\//i.test(link.targetUrl)) {
+      res.status(404).send('Shortlink not found.');
+      return;
+    }
+    res.redirect(302, link.targetUrl);
+  });
 
   app.use('/api', apiRoutes);
 

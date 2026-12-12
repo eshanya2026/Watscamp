@@ -139,7 +139,7 @@ export function DashboardPage() {
       </header>
 
       {/* Four equal-width KPI cards (2-col mobile, 4-col desktop, 16px gap) */}
-      <section aria-label="Key metrics" className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <section aria-label="Key metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         {cards.map((card) => {
           const Icon = card.icon;
           return (

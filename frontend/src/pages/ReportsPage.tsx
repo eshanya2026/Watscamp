@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { LucideIcon } from 'lucide-react';
-import { AlertTriangle, CheckCheck, Eye, Megaphone, Pause, Play, Radio, RefreshCw, Reply, Send, SlidersHorizontal } from 'lucide-react';
+import { AlertTriangle, CheckCheck, Eye, Link2, Megaphone, Pause, Play, Radio, RefreshCw, Reply, Send, SlidersHorizontal } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { DashboardReportData, DateRangePreset } from '../types';
 import { DateToolbar } from '../components/DateToolbar';
@@ -36,7 +36,7 @@ export function ReportsPage() {
   const campaignParam = searchParams.get('campaignId') || '';
 
   const { trackAction, updatePageState } = useActivity();
-  const [report, setReport] = useState<DashboardReportData | null>(null);
+  const [report, setReport] = useState<(DashboardReportData & { shortLinks?: { count: number; totalClicks: number } }) | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [live, setLive] = useState(true);
@@ -132,6 +132,17 @@ export function ReportsPage() {
     { key: 'read', label: 'Read', value: read, icon: Eye, color: '#2563EB', tint: '#EFF6FF', caption: sent ? `${pct(read)}% read rate` : 'Read receipts', share: pct(read), list: 'read' },
     { key: 'failed', label: 'Failed', value: failed, icon: AlertTriangle, color: '#B43838', tint: '#FDF0F0', caption: failed ? `${pct(failed)}% of sent` : 'No delivery failures', share: pct(failed), list: 'failed' },
     { key: 'replies', label: 'Replies', value: replies, icon: Reply, color: '#6D28D9', tint: '#F5F0FF', caption: sent ? `${pct(replies)}% response rate` : 'Attributed replies', share: pct(replies), list: 'replies' },
+    ...(report?.shortLinks && report.shortLinks.count > 0
+      ? [{
+          key: 'link_clicks',
+          label: 'Link Clicks',
+          value: report.shortLinks.totalClicks,
+          icon: Link2,
+          color: '#0369A1',
+          tint: '#E0F2FE',
+          caption: `${report.shortLinks.count} shortlink${report.shortLinks.count === 1 ? '' : 's'} tracked`,
+        }]
+      : []),
   ];
 
   return (
@@ -171,14 +182,14 @@ export function ReportsPage() {
         <DateToolbar preset={rangeParam} fromDate={fromParam} toDate={toParam}
           onChange={next => updateFilters({ range: next.range, from: next.from, to: next.to })} />
         <div className="ops-card flex flex-wrap items-end gap-4 px-4 py-3.5">
-          <label className="flex min-w-[14rem] flex-1 flex-col gap-1 text-[12px] font-medium text-[#56645C]">
+          <label className="flex w-full sm:w-auto sm:min-w-[14rem] flex-1 flex-col gap-1 text-[12px] font-medium text-[#56645C]">
             Campaign
             <select value={campaignParam} onChange={e => updateFilters({ campaignId: e.target.value })} className="field h-9 px-3 text-[13px] text-[#18251F]">
               <option value="">All campaigns</option>
               {campaigns.map(c => <option key={c.campaignId} value={c.campaignId}>{c.title}</option>)}
             </select>
           </label>
-          <label className="flex min-w-[14rem] flex-1 flex-col gap-1 text-[12px] font-medium text-[#56645C]">
+          <label className="flex w-full sm:w-auto sm:min-w-[14rem] flex-1 flex-col gap-1 text-[12px] font-medium text-[#56645C]">
             Department
             <select value={deptParam} onChange={e => updateFilters({ department: e.target.value })} className="field h-9 px-3 text-[13px] text-[#18251F]">
               <option value="">All departments</option>
@@ -203,7 +214,7 @@ export function ReportsPage() {
             {campaignTitle ? `Campaign: ${campaignTitle}` : 'All campaigns'}{deptParam && ` · ${deptParam}`} · click a card to see the people
           </p>
         </div>
-        <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-3 xl:grid-cols-[repeat(auto-fit,minmax(175px,1fr))]">
           {cards.map(card => {
             const Icon = card.icon;
             const active = card.list !== undefined && card.list === listMetric;

@@ -396,7 +396,7 @@ export function LiveMonitorPage() {
                 </div>
 
                 {/* Animated Live KPI Counters */}
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                   {[
                     { label: 'Destinations', val: mr.metrics.totalDestinations, tone: 'text-[#0F2321]' },
                     { label: 'Sent', val: mr.metrics.sentCount, tone: 'text-[#074742]' },

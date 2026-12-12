@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { ENV } from '../../config/env.js';
 import { CampaignRunModel } from '../../models/CampaignRun.js';
 import { RunRecipientModel } from '../../models/RunRecipient.js';
+import { ShortLinkModel } from '../../models/ShortLink.js';
 import { ReportChatTurn } from '../ai/aiService.js';
 import { classifyFailureRule } from './ruleClassifier.js';
 import { buildActivitySummaryBundle, formatDurationHuman } from './activityReportService.js';
@@ -305,6 +306,34 @@ export async function handleSpecialReportRequest(params: {
 }): Promise<SpecialReportAiResult> {
   const { question, campaign, history, userContext } = params;
   const tamilUser = hasTamilScript(question);
+
+  if (/\b(shortlink|short\s*link|link\s*click|clicked\s+(the\s+)?link|url\s+click)\b/i.test(question)) {
+    const scopeCampaignId = campaign?.campaignId || (userContext?.pageState?.campaignId as string | undefined);
+    const links = await ShortLinkModel.find(scopeCampaignId ? { campaignId: scopeCampaignId } : {})
+      .sort({ clickCount: -1, createdAt: -1 })
+      .lean();
+    if (links.length === 0) {
+      return {
+        handled: true,
+        answer: scopeCampaignId
+          ? 'No tracked shortlinks have been created for this campaign yet.'
+          : 'No tracked shortlinks have been created yet.',
+        interpretedFilters: scopeCampaignId ? [`Campaign: ${campaign?.title || scopeCampaignId}`] : ['Scope: All campaigns'],
+        providerUsed: 'database',
+      };
+    }
+    const totalClicks = links.reduce((sum, l) => sum + (l.clickCount || 0), 0);
+    const details = links
+      .slice(0, 5)
+      .map((l) => `/s/${l.shortCode} (${l.clickCount || 0} click${(l.clickCount || 0) === 1 ? '' : 's'} to ${l.targetUrl})`)
+      .join('; ');
+    return {
+      handled: true,
+      answer: `Total tracked shortlink clicks: ${totalClicks} across ${links.length} shortlink${links.length === 1 ? '' : 's'}. Breakdown: ${details}.`,
+      interpretedFilters: scopeCampaignId ? [`Campaign: ${campaign?.title || scopeCampaignId}`] : ['Scope: All campaigns'],
+      providerUsed: 'database',
+    };
+  }
 
   const recentCampaigns = await CampaignRunModel.find({})
     .sort({ createdAt: -1 })

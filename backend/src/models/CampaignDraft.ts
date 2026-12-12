@@ -130,7 +130,7 @@ export interface DraftChatMessage {
   urlWarningOffer?: {
     urls: string[];
     reason: string;
-    resolved?: 'kept' | 'adjusted';
+    resolved?: 'kept' | 'adjusted' | 'shortened';
   };
   mediaReminderOffer?: {
     resolved?: 'uploaded' | 'skipped';

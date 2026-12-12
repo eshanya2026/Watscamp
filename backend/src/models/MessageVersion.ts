@@ -15,6 +15,12 @@ export interface IMessageVersion extends Document {
   lockedBodySuffix?: string;
   lockedFooter?: string;
   parameters: Array<{ name: string; value: string }>;
+  mediaAttachment?: {
+    kind: string;
+    fileName: string;
+    mimeType?: string;
+    url: string;
+  } | null;
   compiledText: string;
   contentHash: string;
   createdBy: {
@@ -47,6 +53,7 @@ const MessageVersionSchema = new Schema<IMessageVersion>(
       },
     ],
     compiledText: { type: String, required: true },
+    mediaAttachment: { type: Schema.Types.Mixed, default: null },
     contentHash: { type: String, required: true, index: true },
     createdBy: {
       userId: { type: String, required: true },

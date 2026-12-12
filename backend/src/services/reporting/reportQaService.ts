@@ -120,7 +120,11 @@ export async function answerReportQuestion(
   }
 
   const explicitInQuestion = await findExplicitCampaignInText(asked);
-  const effectiveCampaign = explicitInQuestion || campaign || (await inferCampaignFromHistory(history));
+  const isPeriodSwitchQuery =
+    /\b(today|yesterday|this\s+week|last\s+week|this\s+month|last\s+month|this\s+year)\b/i.test(asked) &&
+    !/\b(this|that|it|its|same)\s+campaign\b/i.test(asked);
+  const effectiveCampaign =
+    explicitInQuestion || campaign || (isPeriodSwitchQuery ? undefined : await inferCampaignFromHistory(history));
 
   const special = await handleSpecialReportRequest({
     question: asked,

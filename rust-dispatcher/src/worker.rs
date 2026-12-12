@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::rules::{redact_phone, RulesEngine};
-use crate::wati::{humanize_failure_reason, SendOutcome, WatiClient};
+use crate::wati::{humanize_failure_reason, FallbackMessageContent, SendOutcome, WatiClient};
 use bson::{doc, DateTime as BsonDateTime, Document};
 use futures::stream::TryStreamExt;
 use mongodb::options::{FindOptions, ReturnDocument};
@@ -383,14 +383,27 @@ async fn dispatch_run_batch(ctx: &WorkerContext, run: Document) -> Result<(), mo
     let broadcast_title = run.get_str("title").unwrap_or("MAPIMS Broadcast").to_string();
     let version_id = run.get_str("messageVersionId").unwrap_or("").to_string();
 
-    // Load template parameters from immutable MessageVersion
+    // Load template parameters and fallback content from immutable MessageVersion
     let versions_coll = ctx.db.collection::<Document>("messageversions");
     let mut params: Vec<(String, String)> = Vec::new();
+    let mut fallback = FallbackMessageContent::default();
     if let Ok(Some(ver)) = versions_coll.find_one(doc! { "versionId": &version_id }).await {
+        if let Ok(ct) = ver.get_str("compiledText") {
+            fallback.compiled_text = ct.to_string();
+        }
+        if let Ok(media_doc) = ver.get_document("mediaAttachment") {
+            fallback.media_kind = media_doc.get_str("kind").ok().map(|s| s.to_string());
+            fallback.media_file_name = media_doc.get_str("fileName").ok().map(|s| s.to_string());
+            fallback.media_mime_type = media_doc.get_str("mimeType").ok().map(|s| s.to_string());
+            fallback.media_url = media_doc.get_str("url").ok().map(|s| s.to_string());
+        }
         if let Ok(arr) = ver.get_array("parameters") {
             for item in arr {
                 if let Some(d) = item.as_document() {
                     if let (Ok(k), Ok(v)) = (d.get_str("name"), d.get_str("value")) {
+                        if k == "1" && fallback.media_url.as_deref().is_some_and(|u| u.starts_with('/')) && v.starts_with("http") {
+                            fallback.media_url = Some(v.to_string());
+                        }
                         params.push((k.to_string(), v.to_string()));
                     }
                 }
@@ -456,10 +469,11 @@ async fn dispatch_run_batch(ctx: &WorkerContext, run: Document) -> Result<(), mo
             let tmpl = template_name.clone();
             let b_title = broadcast_title.clone();
             let p_clone = params.clone();
+            let fb_clone = fallback.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
-                process_single_recipient(&ctx_clone, rec, &tmpl, &b_title, p_clone).await;
+                process_single_recipient(&ctx_clone, rec, &tmpl, &b_title, p_clone, &fb_clone).await;
             }));
         }
         for h in handles {
@@ -477,6 +491,7 @@ async fn process_single_recipient(
     template_name: &str,
     broadcast_title: &str,
     params: Vec<(String, String)>,
+    fallback: &FallbackMessageContent,
 ) {
     let rec_id = rec.get_str("recipientRecordId").unwrap_or("").to_string();
     let run_id = rec.get_str("runId").unwrap_or("").to_string();
@@ -530,7 +545,7 @@ async fn process_single_recipient(
 
     let outcome = ctx
         .wati
-        .send_template_message(&phone, template_name, broadcast_title, &local_msg_id, params)
+        .send_template_message(&phone, template_name, broadcast_title, &local_msg_id, params, Some(fallback))
         .await;
 
     match outcome {
