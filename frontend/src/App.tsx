@@ -88,6 +88,9 @@ export function App() {
             <Route path="auditlog" element={<AuditLogPage />} />
             <Route path="settings" element={<SettingsPage />} />
           </Route>
+          <Route path="ui/1" element={<CampaignsPage />} />
+          <Route path="ui/2" element={<DashboardPage />} />
+          <Route path="ui/3" element={<LiveMonitorPage />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
           </Routes>
         </ActivityProvider>
